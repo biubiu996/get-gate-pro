@@ -65,28 +65,34 @@ def _speed_load_score(speed_mbps: Any, sessions: Any) -> float:
 
 
 def _latency_score(latency_ms: Any, jitter_ms: Any = None) -> float:
-    """贴近真实体感的延迟与抖动评分 (0-10)."""
+    """贴近真实 SSTP 全链握手体感的延迟与抖动评分 (0-10).
+
+    CF Worker 全链检测包含完整 TLS+SSTP+PPP+HTTP 多次往返:
+    - 近端/极速节点 <=1500ms 满分
+    - 跨太平洋优质日韩/亚太节点 2800-4200ms 区分在 5.5-8.5 分
+    - 劣化慢速尾部 >=5500ms 归零
+    """
     if not isinstance(latency_ms, (int, float)) or latency_ms <= 0:
         return 3.0
     ms = float(latency_ms)
-    if ms <= 350:
+    if ms <= 1500:
         base = 10.0
-    elif ms <= 800:
-        base = 10.0 - (ms - 350.0) / 450.0 * 4.0  # 800ms -> 6.0
-    elif ms <= 1500:
-        base = 6.0 - (ms - 800.0) / 700.0 * 4.0   # 1500ms -> 2.0
-    elif ms <= 2200:
-        base = 2.0 - (ms - 1500.0) / 700.0 * 2.0  # 2200ms -> 0.0
+    elif ms <= 3500:
+        base = 10.0 - (ms - 1500.0) / 2000.0 * 2.5  # 3500ms -> 7.5
+    elif ms <= 4500:
+        base = 7.5 - (ms - 3500.0) / 1000.0 * 3.0   # 4500ms -> 4.5
+    elif ms <= 5500:
+        base = 4.5 - (ms - 4500.0) / 1000.0 * 3.0   # 5500ms -> 1.5
     else:
-        base = 0.0
+        base = max(0.0, 1.5 - (ms - 5500.0) / 1500.0 * 1.5)
 
     jitter = float(jitter_ms or 0.0)
-    jitter_penalty = min(2.5, max(0.0, (jitter - 120.0) / 180.0)) if jitter > 120 else 0.0
+    jitter_penalty = min(2.5, max(0.0, (jitter - 350.0) / 350.0)) if jitter > 350 else 0.0
     return max(0.0, min(10.0, base - jitter_penalty))
 
 
 def _stability_type_score(node: dict[str, Any]) -> float:
-    """网络类型 (住宅优先) + 持续在线时长 + 历史可用率综合评分 (0-10)."""
+    """网络类型 (住宅优先) + 持续在线时长 + 历史可用率 + 实时在榜加权综合评分 (0-10)."""
     kind = node.get("residential") or "unknown"
     type_pts = {"residential": 10.0, "unknown": 6.0, "datacenter": 4.0}.get(kind, 6.0)
 
@@ -104,7 +110,12 @@ def _stability_type_score(node: dict[str, Any]) -> float:
 
     rate = node.get("stability_rate")
     hist_pts = float(rate) * 10.0 if isinstance(rate, (int, float)) else 7.0
-    return 0.50 * type_pts + 0.25 * up_pts + 0.25 * hist_pts
+    score = 0.50 * type_pts + 0.25 * up_pts + 0.25 * hist_pts
+    if node.get("in_live_vpngate") is True:
+        score = min(10.0, score + 1.0)
+    elif node.get("in_live_vpngate") is False:
+        score = max(0.0, score - 1.5)
+    return score
 
 
 def quality_score_100(node: dict[str, Any]) -> int:
@@ -133,13 +144,14 @@ def annotate(
 ) -> int:
     """给成功节点附加 Scamalytics 纯净度与综合体验评分 (所有成功节点均有 quality_100)."""
     cached: dict[str, dict[str, Any]] = {}
-    for item in history:
-        ip = (item.get("exit") or {}).get("ip")
-        score = item.get("purity")
-        if ip and isinstance(score, dict) and score.get("purity") is not None:
-            if "proxycheck" in score or "ipapi" in score:
-                continue
-            cached[str(ip)] = score
+    for source_list in (history, results):
+        for item in source_list:
+            ip = (item.get("exit") or {}).get("ip")
+            score = item.get("purity")
+            if ip and isinstance(score, dict) and score.get("purity") is not None:
+                if "proxycheck" in score or "ipapi" in score:
+                    continue
+                cached[str(ip)] = score
 
     fetched: dict[str, dict[str, Any]] = {}
     pending: list[str] = []

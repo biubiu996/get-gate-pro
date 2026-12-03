@@ -334,6 +334,8 @@ def check_from_upstream(
         return []
 
     live_by_key = {f"{str(n['host']).lower()}:{int(n['port'])}": n for n in live_nodes}
+    live_by_host = {str(n["host"]).lower(): n for n in live_nodes}
+    live_by_ip = {str(n["ip"]): n for n in live_nodes if n.get("ip")}
     candidates: list[dict[str, Any]] = []
     skipped_zombie = 0
     for item in raw_avail:
@@ -364,7 +366,7 @@ def check_from_upstream(
 
         # 合并实时 VPN Gate 带宽 / 在线人数 / 在线时长元数据
         key = f"{host}:{port}"
-        live = live_by_key.get(key)
+        live = live_by_key.get(key) or live_by_host.get(host) or live_by_ip.get(str(item.get("ip") or ""))
         if live:
             for f in ("speed_mbps", "sessions", "uptime_min", "vpngate_score", "vpngate_ping_ms"):
                 rec[f] = live.get(f, 0)
@@ -385,9 +387,11 @@ def check_from_upstream(
             continue
         candidates.append(rec)
 
-    # 优先复检在最新 VPN Gate 在线且高带宽低延迟的节点
+    # 优先复检亚太/欧美核心地区且在线高带宽低延迟节点
+    tier1 = {"JP", "KR", "SG", "HK", "TW", "US", "CA", "GB", "UK", "DE", "AU", "NL", "FR"}
     candidates.sort(
         key=lambda n: (
+            0 if str(n.get("country_code") or "").upper() in tier1 else 1,
             0 if n.get("in_live_vpngate") else 1,
             -(float(n.get("speed_mbps") or 0.0)),
             int(n.get("worker_latency_ms") or 99999),

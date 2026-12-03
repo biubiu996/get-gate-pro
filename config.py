@@ -55,9 +55,10 @@ class Config:
     stats_ttl_days: int
 
     # 实测体验硬门槛 (解决"CI 测得通, 实际用卡死"的核心筛选)
+    # 注: CF Worker 实测的是跨太平洋完整 SSTP(TLS+PPP+HTTP) 全链耗时 (日韩优质机约 3000-4300ms, 劣化尾部 >5000ms)
     min_speed_mbps: float = 15.0
-    max_worker_latency_ms: int = 1800
-    max_jitter_ms: int = 600
+    max_worker_latency_ms: int = 4600
+    max_jitter_ms: int = 1200
     max_sessions: int = 80
     min_uptime_minutes: int = 30
     max_fraud_score: int = 75
@@ -237,8 +238,8 @@ def load_config(env: Mapping[str, str] | None = None, repo_dir: str | None = Non
         blacklist_skip_hours=max(0.0, float(_env_value(env, "BLACKLIST_SKIP_HOURS", "24"))),
         stats_ttl_days=max(1, int(_env_value(env, "STATS_TTL_DAYS", "7"))),
         min_speed_mbps=max(0.0, float(_env_value(env, "MIN_SPEED_MBPS", "15"))),
-        max_worker_latency_ms=max(0, int(_env_value(env, "MAX_WORKER_LATENCY_MS", "1800"))),
-        max_jitter_ms=max(0, int(_env_value(env, "MAX_JITTER_MS", "600"))),
+        max_worker_latency_ms=max(0, int(_env_value(env, "MAX_WORKER_LATENCY_MS", "4600"))),
+        max_jitter_ms=max(0, int(_env_value(env, "MAX_JITTER_MS", "1200"))),
         max_sessions=max(0, int(_env_value(env, "MAX_SESSIONS", "80"))),
         min_uptime_minutes=max(0, int(_env_value(env, "MIN_UPTIME_MINUTES", "30"))),
         max_fraud_score=max(0, int(_env_value(env, "MAX_FRAUD_SCORE", "75"))),

@@ -72,9 +72,9 @@ def test_apply_probe_never_overwrites_worker_rtt_or_rescues_by_default():
 def test_filter_usable_results_drops_slow_and_high_jitter():
     cfg = config.load_config(env={"CHECK_WORKER": "https://w.example/check?sstp="})
     results = [
-        {"host": "good.opengw.net", "port": 443, "success": True, "worker_latency_ms": 300, "jitter_ms": 40, "exit": {"ip": "1.2.3.4"}},
-        {"host": "slow.opengw.net", "port": 443, "success": True, "worker_latency_ms": 2500, "jitter_ms": 40, "exit": {"ip": "1.2.3.5"}},
-        {"host": "flappy.opengw.net", "port": 443, "success": True, "worker_latency_ms": 300, "jitter_ms": 900, "exit": {"ip": "1.2.3.6"}},
+        {"host": "good.opengw.net", "port": 443, "success": True, "worker_latency_ms": 3500, "jitter_ms": 200, "exit": {"ip": "1.2.3.4"}},
+        {"host": "slow.opengw.net", "port": 443, "success": True, "worker_latency_ms": 5200, "jitter_ms": 200, "exit": {"ip": "1.2.3.5"}},
+        {"host": "flappy.opengw.net", "port": 443, "success": True, "worker_latency_ms": 3500, "jitter_ms": 1600, "exit": {"ip": "1.2.3.6"}},
         {"host": "noip.opengw.net", "port": 443, "success": True, "worker_latency_ms": 300, "jitter_ms": 20, "exit": None},
     ]
     dropped = checker.filter_usable_results(results, {}, cfg)
@@ -92,7 +92,7 @@ def test_experience_ranking_beats_slow_zero_fraud_node():
     slow_zero_fraud = {
         "host": "snail.opengw.net", "port": 443, "residential": "residential",
         "speed_mbps": 2.0, "sessions": 70, "uptime_min": 40,
-        "worker_latency_ms": 1700, "latency_ms": 1700, "jitter_ms": 450,
+        "worker_latency_ms": 5100, "latency_ms": 5100, "jitter_ms": 900,
         "purity": {"purity": 100, "scamalytics": 0}, "stability_rate": 0.5,
     }
     fast_clean["quality_100"] = purity.quality_score_100(fast_clean)

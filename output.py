@@ -53,10 +53,13 @@ NETWORK_BUCKETS = (
 )
 
 _TYPE_RANK = {"residential": 0, "datacenter": 1, "unknown": 2}
-# 亚太高频地区优先排在前面, 便于国内客户端默认直达低延迟区域
+# 亚太高频及主流欧美干净地区优先排在前面, 便于国内客户端默认直达低延迟可用区域
 _REGION_PRIORITY = {
-    "JP": 0, "SG": 1, "HK": 2, "TW": 3, "KR": 4, "US": 5, "GB": 6, "DE": 7, "CA": 8, "AU": 9,
+    "JP": 0, "SG": 1, "HK": 2, "TW": 3, "KR": 4, "US": 5, "GB": 6, "UK": 6,
+    "CA": 7, "DE": 8, "AU": 9, "NL": 10, "FR": 11, "CH": 12, "SE": 13,
 }
+# 默认剔除受严厉地理封锁/高风控制裁的地区 (对 Google/AI/流媒体几乎不可用)
+_EXCLUDED_COUNTRIES = {"IR", "RU", "BY", "KP", "SY", "CU", "CN"}
 
 
 def _node_sort_key(node: dict[str, Any]) -> tuple[Any, ...]:
@@ -88,6 +91,9 @@ def select_curated_nodes(
     """按单国上限 + 全局上限 + 欺诈分上限精选高质量节点 (保证地区多样性且不过载 Clash)."""
     pool: list[dict[str, Any]] = []
     for node in available:
+        cc = str(node.get("country_code") or "").upper()
+        if cc in _EXCLUDED_COUNTRIES:
+            continue
         fraud = (node.get("purity") or {}).get("scamalytics")
         if max_fraud_score > 0 and isinstance(fraud, (int, float)) and fraud > max_fraud_score:
             continue
@@ -280,7 +286,12 @@ def build_nodes_text(
     """生成纯节点行: 每行 = 入口地址#国家-类别-序号-Q质量-F风险-带宽M$sstp://vpn:vpn@host:port."""
     available = list(data.get("available") or [])
     if limit > 0 and len(available) > limit:
-        available = sorted(available, key=_node_sort_key)[:limit]
+        # 极速版 (nodes-lite.txt) 优先挑亚太/欧美核心地区高质节点, 避免小众偏远地区占满名额
+        def _lite_key(n: dict[str, Any]) -> tuple[Any, ...]:
+            cc = str(n.get("country_code") or "").upper()
+            tier = 0 if cc in _REGION_PRIORITY else 1
+            return (tier, _REGION_PRIORITY.get(cc, 50) // 5, _node_sort_key(n))
+        available = sorted(available, key=_lite_key)[:limit]
     entries = format_node_entries(available, edge_hosts, ports)
     return "\n".join(item["line"] for item in entries) + "\n"
 
