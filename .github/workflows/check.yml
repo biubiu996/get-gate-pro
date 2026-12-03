@@ -44,18 +44,6 @@ jobs:
           EDT_WS_PATH: ${{ secrets.EDT_WS_PATH }}
           CUSTOM_DIRECT_DOMAINS: ${{ vars.CUSTOM_DIRECT_DOMAINS }}
           SITE_URL: ${{ vars.SITE_URL }}
-          CHECK_CONCURRENCY: "24"
-          CHECK_TIMEOUT: "18"
-          CHECK_SAMPLES: "2"
-          MIN_SPEED_MBPS: "15"
-          MAX_WORKER_LATENCY_MS: "1800"
-          MAX_JITTER_MS: "600"
-          MAX_NODES_PER_COUNTRY: "8"
-          MAX_TOTAL_NODES: "40"
-          LITE_TOTAL_NODES: "15"
-          MAX_EDGE_HOSTS: "12"
-          SSTP_PROBE: "0"
-          SSTP_RESCUE: "0"
 
       - name: Configure Pages
         uses: actions/configure-pages@v5
