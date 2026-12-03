@@ -1,0 +1,72 @@
+name: VPN Gate Node Check
+
+on:
+  schedule:
+    - cron: "0 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: gate-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install dependencies via uv
+        run: uv sync --no-dev
+
+      - name: Fetch, validate & curate VPN Gate SSTP nodes
+        run: uv run python vpngate.py
+        env:
+          CHECK_WORKER: ${{ secrets.DOMAIN }}
+          SECRET_KEY: ${{ secrets.SECRET_KEY }}
+          EDT_DOMAIN: ${{ secrets.EDT_DOMAIN }}
+          EDT_UUID: ${{ secrets.EDT_UUID }}
+          EDT_WS_PATH: ${{ secrets.EDT_WS_PATH }}
+          CUSTOM_DIRECT_DOMAINS: ${{ vars.CUSTOM_DIRECT_DOMAINS }}
+          SITE_URL: ${{ vars.SITE_URL }}
+          CHECK_CONCURRENCY: "24"
+          CHECK_TIMEOUT: "18"
+          CHECK_SAMPLES: "2"
+          MIN_SPEED_MBPS: "15"
+          MAX_WORKER_LATENCY_MS: "1800"
+          MAX_JITTER_MS: "600"
+          MAX_NODES_PER_COUNTRY: "8"
+          MAX_TOTAL_NODES: "40"
+          LITE_TOTAL_NODES: "15"
+          MAX_EDGE_HOSTS: "12"
+          SSTP_PROBE: "0"
+          SSTP_RESCUE: "0"
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: 'public'
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+      - name: Show site URL
+        run: 'echo "site: ${{ steps.deployment.outputs.page_url }}"'

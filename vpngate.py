@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""VPN Gate SSTP 节点智能筛选与测活流水线 (v2 实测体验优化版).
+
+流程:
+  1. 获取 VPN Gate 原始节点 (保留 Speed / Sessions / Uptime / Score)
+  2. 只保留 TCP 入口 SSTP 节点, 合并有界历史优质节点并去重
+  3. 预筛选剔除低带宽 / 超载 / 短命节点 + 黑名单过滤, 优先检测高带宽节点
+  4. 并发调用检测 Worker 多样本验证 + 并行校验真 Cloudflare 优选入口 (去假 CF/去慢入口)
+  5. 真实可用性硬门控 (高延迟/高抖动/无出口 IP 淘汰) + Scamalytics 纯净度 & 综合体验评分
+  6. 单国/总量精选瘦身 -> 输出 data.json / index.html / nodes.txt / nodes-lite.txt / 可选 clash.yaml
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import checker
+import config
+import edge
+import logsetup
+import output
+import purity
+import sources
+import state
+from config import mask_secret
+
+
+class FatalError(RuntimeError):
+    """业务上不可继续的错误."""
+
+
+def main() -> None:
+    """执行一次完整流水线."""
+    logsetup.setup()
+    cfg = config.load_config()
+    cfg.validate()
+
+    gate_log = logsetup.get("VPN GATE")
+    worker_log = logsetup.get("CLOUDFLARE WORKER")
+
+    session = checker.make_session(cfg.concurrency)
+    rows, source = sources.fetch_vpngate(cfg, session)
+    raw_count = len(rows)
+    if raw_count == 0:
+        raise FatalError("VPN Gate 返回 0 个原始节点 (数据源异常, 不允许生成空结果)")
+
+    sstp_nodes = sources.to_sstp_nodes(rows)
+    sstp_count = len(sstp_nodes)
+    if sstp_count == 0:
+        raise FatalError(
+            f"从 {raw_count} 个原始节点中没有解析出任何 SSTP(TCP) 节点 — 数据格式可能已变化, 需要人工适配"
+        )
+
+    previous = state.fetch_previous_state(
+        cfg.previous_data_url, cfg.http_timeout, max_keep=cfg.history_max_keep
+    )
+    history = previous.nodes
+    node_stats = previous.stats
+    unique_nodes = sources.dedupe(list(sstp_nodes) + history)
+    gate_log.info(
+        "合并候选: 新 %d + 优质历史 %d -> 去重后 %d",
+        len(sstp_nodes),
+        len(history),
+        len(unique_nodes),
+    )
+
+    external_blacklist = state.load_external_blacklist(cfg)
+    unique_nodes, blacklist_skipped = state.filter_blacklisted(
+        unique_nodes, node_stats, external_blacklist, cfg
+    )
+    unique_nodes, _ = sources.prefilter_and_rank_candidates(unique_nodes, cfg)
+
+    if cfg.max_check_nodes > 0 and len(unique_nodes) > cfg.max_check_nodes:
+        gate_log.info("按带宽/负载潜力截断检测队列: %d -> Top %d", len(unique_nodes), cfg.max_check_nodes)
+        unique_nodes = unique_nodes[: cfg.max_check_nodes]
+
+    gate_log.info("获取原始节点: %d | SSTP: %d | 最终提交检测: %d", raw_count, sstp_count, len(unique_nodes))
+    worker_log.info(
+        "提交检测: %d (并发 %d, 采样 %d 次, 单次超时 %ss)",
+        len(unique_nodes),
+        cfg.concurrency,
+        cfg.check_samples,
+        cfg.check_timeout,
+    )
+
+    started = time.time()
+    edge_executor = ThreadPoolExecutor(max_workers=1)
+    edge_future = edge_executor.submit(edge.build_edge_pool, cfg)
+    try:
+        results = checker.check_all(unique_nodes, session, cfg)
+        edge_hosts = edge_future.result()
+    finally:
+        edge_executor.shutdown(wait=True)
+    elapsed = time.time() - started
+
+    if cfg.sstp_probe:
+        checker.probe_latencies(results, cfg)
+        rescued = checker.apply_probe_results(results, cfg)
+        if rescued:
+            worker_log.info("SSTP 兜底探测: 挽回 %d 个节点 (仅在显式开启 SSTP_RESCUE 时生效)", rescued)
+
+    state.update_stats(node_stats, results, cfg)
+    checker.filter_usable_results(results, node_stats, cfg)
+    purity.annotate(results, history, cfg)
+
+    success = [item for item in results if item.get("success")]
+    failed = [item for item in results if not item.get("success")]
+    worker_errors = [item for item in failed if item.get("worker_error")]
+
+    worker_log.info("通过全链实测与可用性门控: %d | 淘汰/失败: %d%s | 耗时: %.1fs",
+                    len(success),
+                    len(failed),
+                    f" (其中 Worker 异常 {len(worker_errors)})" if worker_errors else "",
+                    elapsed)
+
+    if not success:
+        raise FatalError("本次没有任何满足质量门槛的可用节点 — 不生成空结果, 保留上次产物")
+
+    data = output.build_outputs(
+        results, raw_count, sstp_count, source, cfg, len(history), node_stats, blacklist_skipped
+    )
+    logsetup.get("RESULT").info(
+        "全链可用 %d -> 精选输出 %d 个精品节点 (%d 个国家, 均延迟 %dms, 均带宽 %.1fMbps)",
+        data["stats"]["success_raw"],
+        data["stats"]["success"],
+        data["stats"]["countries"],
+        data["stats"]["latency_avg_ms"],
+        data["stats"]["speed_avg_mbps"],
+    )
+
+    written_paths = output.write_outputs(cfg, data, edge_hosts)
+    for path in written_paths:
+        relative = mask_secret(os.path.relpath(path, cfg.repo_dir), cfg.secret_key)
+        logsetup.get("WEBSITE").info("生成 %s", relative)
+
+    logsetup.get("USAGE").info(
+        "edgetunnel 自动轮换 (标准 40 节点): %s",
+        mask_secret(cfg.nodes_url, cfg.secret_key),
+    )
+    logsetup.get("USAGE").info(
+        "edgetunnel 极速精简 (Top %d 节点): %s",
+        cfg.lite_total_nodes,
+        mask_secret(cfg.nodes_url.replace("nodes.txt", "nodes-lite.txt"), cfg.secret_key),
+    )
+    session.close()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise
+    except (
+        FatalError,
+        config.ConfigError,
+        sources.SourceError,
+        edge.EdgePoolError,
+        output.OutputError,
+    ) as exc:
+        logsetup.die(str(exc))
+    except Exception as exc:  # noqa: BLE001
+        logsetup.die(f"程序异常: {type(exc).__name__}: {exc}")

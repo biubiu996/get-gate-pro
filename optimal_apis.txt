@@ -1,0 +1,25 @@
+# 优选 API 默认列表 (一行一个; # 开头为注释)
+# 聚焦三网低延迟亚洲/优选源 (已剔除欧美高延迟段如 DE/US)
+# section: ct|cu|cmcc|extra 用于分线路覆盖, 环境变量 OPTIMAL_API_CT/CU/CMCC/EXTRA
+
+# section: ct
+https://cf.090227.xyz/ct?ips=30&port=443
+https://090227.pages.dev/bestcf?isp=ct&ips=30
+
+# section: cu
+https://cf.090227.xyz/cu?ips=30&port=443
+https://090227.pages.dev/bestcf?isp=cu&ips=30
+
+# section: cmcc
+https://cf.090227.xyz/cmcc?ips=30&port=443
+https://090227.pages.dev/bestcf?isp=cmcc&ips=30
+
+# section: extra
+https://addressesapi.090227.xyz/cmcc?ips=30&port=443
+https://addressesapi.090227.xyz/ct?ips=30&port=443
+https://addressesapi.090227.xyz/CloudFlareYes
+https://ipdb.api.030101.xyz/?type=bestcf&country=false
+https://raw.githubusercontent.com/ymyuuu/IPDB/main/BestCF/bestcfv4.txt
+https://bestcf.pages.dev/wetest/ipv4.txt
+https://bestcf.pages.dev/cfyes/ipv4.txt
+https://bestcf.pages.dev/gslege/SG.txt

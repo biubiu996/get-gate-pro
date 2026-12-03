@@ -1,0 +1,26 @@
+# 静态优选域名池 (一行一个, 格式 host:port; # 开头为注释)
+# 经中国移动/联通/电信实测校验: 100% 落入 Cloudflare Anycast 网段且低延迟
+# 已剔除非 CF 节点 (如 Akamai/第三方源) 及高延迟/易超时域名
+# 环境变量 EDGE_HOSTS 会整体覆盖本文件, EDGE_HOSTS_EXTRA 在末尾追加
+
+# 低延迟大厂 Cloudflare Anycast 站点
+cf.090227.xyz:443
+spring.io:443
+www.dbs.com.sg:443
+op.chinwa.eu.cc:443
+www.mfyx.cn:443
+cf.nyanya.moe:443
+uspto.gov:443
+cdn.ctn32.us.kg:443
+cloudflare-ip.mofashi.ltd:443
+www.leics.police.uk:443
+p.etime.vip:443
+www.shopify.com:443
+cf.cloudflare.182682.xyz:443
+cf.877774.xyz:443
+linear.app:443
+www.sloomb.com:443
+www.carousell.sg:443
+saas.sin.fan:443
+openai.com:443
+www.vmware.com:443

@@ -1,0 +1,339 @@
+"""产物生成: data.json / index.html / nodes.txt / nodes-lite.txt / 可选原生轻量 clash.yaml.
+
+核心优化:
+1. 按综合实测体验分 (quality_100 降序 -> 实测全链延迟升序 -> 带宽降序) 排序, 告别 0.5Mbps 蜗牛机霸榜
+2. 单国上限 MAX_NODES_PER_COUNTRY (默认 8) + 总量上限 MAX_TOTAL_NODES (默认 40), 彻底根治 Clash 导入 250+ 节点卡顿
+3. 同步输出 nodes-lite.txt (精选 Top 15 极速节点) 与可选原生轻量 clash.yaml (~15KB + .mrs 二进制规则)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from datetime import datetime, timezone
+from typing import Any, Iterable
+
+import clash_export
+from config import Config
+from logsetup import get
+
+log = get("WEBSITE")
+
+
+class OutputError(RuntimeError):
+    """产物生成失败."""
+
+
+COUNTRY_ZH = {
+    "JP": "日本", "KR": "韩国", "US": "美国", "CA": "加拿大", "RU": "俄罗斯",
+    "RO": "罗马尼亚", "TH": "泰国", "VN": "越南", "DE": "德国", "FR": "法国",
+    "GB": "英国", "UK": "英国", "SG": "新加坡", "TW": "台湾", "HK": "香港",
+    "CN": "中国", "AU": "澳大利亚", "NL": "荷兰", "SE": "瑞典", "CH": "瑞士",
+    "IT": "意大利", "ES": "西班牙", "PL": "波兰", "IN": "印度", "BR": "巴西",
+    "MX": "墨西哥", "ID": "印度尼西亚", "MY": "马来西亚", "PH": "菲律宾",
+    "MA": "摩洛哥", "DZ": "阿尔及利亚", "TN": "突尼斯", "JO": "约旦",
+    "KW": "科威特", "QA": "卡塔尔", "OM": "阿曼", "LB": "黎巴嫩",
+    "CY": "塞浦路斯", "IS": "冰岛", "LU": "卢森堡", "MT": "马耳他",
+    "CR": "哥斯达黎加", "PA": "巴拿马", "PE": "秘鲁", "EC": "厄瓜多尔",
+    "TR": "土耳其", "UA": "乌克兰", "CZ": "捷克", "GR": "希腊", "PT": "葡萄牙",
+    "FI": "芬兰", "NO": "挪威", "DK": "丹麦", "IE": "爱尔兰", "BE": "比利时",
+    "AT": "奥地利", "HU": "匈牙利", "AR": "阿根廷", "CL": "智利", "CO": "哥伦比亚",
+    "NZ": "新西兰", "ZA": "南非", "IL": "以色列", "AE": "阿联酋", "SA": "沙特",
+    "EG": "埃及", "HR": "克罗地亚", "BY": "白俄罗斯", "GD": "格林纳达",
+    "LV": "拉脱维亚", "EE": "爱沙尼亚", "LT": "立陶宛", "SK": "斯洛伐克",
+    "SI": "斯洛文尼亚", "BG": "保加利亚", "RS": "塞尔维亚", "GE": "格鲁吉亚",
+    "MD": "摩尔多瓦", "AM": "亚美尼亚", "KZ": "哈萨克斯坦", "UZ": "乌兹别克斯坦",
+    "MN": "蒙古", "NP": "尼泊尔", "LK": "斯里兰卡", "MM": "缅甸",
+}
+
+NETWORK_BUCKETS = (
+    ("residential", "住宅"),
+    ("datacenter", "机房"),
+    ("unknown", "未知"),
+)
+
+_TYPE_RANK = {"residential": 0, "datacenter": 1, "unknown": 2}
+# 亚太高频地区优先排在前面, 便于国内客户端默认直达低延迟区域
+_REGION_PRIORITY = {
+    "JP": 0, "SG": 1, "HK": 2, "TW": 3, "KR": 4, "US": 5, "GB": 6, "DE": 7, "CA": 8, "AU": 9,
+}
+
+
+def _node_sort_key(node: dict[str, Any]) -> tuple[Any, ...]:
+    """综合实测体验优先排序: quality_100 降序 -> 实测全链延迟升序 -> 带宽降序 -> 住宅优先."""
+    q100 = node.get("quality_100")
+    has_q = isinstance(q100, (int, float))
+    lat = node.get("worker_latency_ms")
+    if lat is None:
+        lat = node.get("latency_ms")
+    fraud = (node.get("purity") or {}).get("scamalytics")
+    return (
+        0 if has_q else 1,
+        -(int(q100) if has_q else 0),
+        lat is None,
+        int(lat) if isinstance(lat, (int, float)) else 99999,
+        -(float(node.get("speed_mbps") or 0.0)),
+        _TYPE_RANK.get(node.get("residential") or "unknown", 2),
+        int(fraud) if isinstance(fraud, (int, float)) else 100,
+        node.get("host") or "",
+    )
+
+
+def select_curated_nodes(
+    available: list[dict[str, Any]],
+    max_per_country: int,
+    max_total: int,
+    max_fraud_score: int = 0,
+) -> list[dict[str, Any]]:
+    """按单国上限 + 全局上限 + 欺诈分上限精选高质量节点 (保证地区多样性且不过载 Clash)."""
+    pool: list[dict[str, Any]] = []
+    for node in available:
+        fraud = (node.get("purity") or {}).get("scamalytics")
+        if max_fraud_score > 0 and isinstance(fraud, (int, float)) and fraud > max_fraud_score:
+            continue
+        pool.append(node)
+    if not pool:
+        pool = list(available)  # 保底不返回空
+
+    # 先按国家分组, 每国按综合质量排序并截断至 max_per_country
+    by_code: dict[str, list[dict[str, Any]]] = {}
+    for node in pool:
+        code = str(node.get("country_code") or "?").upper()
+        by_code.setdefault(code, []).append(node)
+
+    per_country_capped: list[dict[str, Any]] = []
+    for code, nodes in by_code.items():
+        nodes.sort(key=_node_sort_key)
+        cap = max_per_country if max_per_country > 0 else len(nodes)
+        per_country_capped.extend(nodes[:cap])
+
+    # 若总量仍超过 max_total, 轮转每国最优节点确保小众高质国家 (如 SG/US/GB) 不被 JP/KR 挤掉
+    if max_total > 0 and len(per_country_capped) > max_total:
+        ordered_codes = sorted(
+            by_code.keys(),
+            key=lambda c: (_REGION_PRIORITY.get(c, 50), _node_sort_key(by_code[c][0])),
+        )
+        queues = {c: sorted(by_code[c], key=_node_sort_key)[: (max_per_country or len(by_code[c]))] for c in ordered_codes}
+        selected: list[dict[str, Any]] = []
+        round_idx = 0
+        while len(selected) < max_total:
+            added = False
+            for c in ordered_codes:
+                q = queues[c]
+                if round_idx < len(q):
+                    selected.append(q[round_idx])
+                    added = True
+                    if len(selected) >= max_total:
+                        break
+            if not added:
+                break
+            round_idx += 1
+        return selected
+
+    return per_country_capped
+
+
+def build_outputs(
+    results: Iterable[dict[str, Any]],
+    raw_count: int,
+    sstp_count: int,
+    source: str,
+    cfg: Config,
+    history_count: int = 0,
+    node_stats: dict[str, Any] | None = None,
+    blacklist_skipped: int = 0,
+) -> dict[str, Any]:
+    """汇总检测结果, 按质量精简后生成 data.json 内容."""
+    results_list = list(results)
+    all_available = [item for item in results_list if item.get("success")]
+    curated = select_curated_nodes(
+        all_available,
+        max_per_country=cfg.max_nodes_per_country,
+        max_total=cfg.max_total_nodes,
+        max_fraud_score=cfg.max_fraud_score,
+    )
+
+    countries: dict[str, dict[str, Any]] = {}
+    for node in curated:
+        name = node.get("country") or "未知"
+        countries.setdefault(name, {"code": node.get("country_code") or "?", "nodes": []})["nodes"].append(node)
+
+    scored_purity = [item["purity"]["purity"] for item in curated if item.get("purity")]
+    scored_lat = [
+        item["latency_ms"] for item in curated if isinstance(item.get("latency_ms"), (int, float))
+    ]
+    scored_spd = [
+        item["speed_mbps"] for item in curated if isinstance(item.get("speed_mbps"), (int, float)) and item["speed_mbps"] > 0
+    ]
+
+    stats = {
+        "raw_nodes": raw_count,
+        "sstp_nodes": sstp_count,
+        "checked": len(results_list),
+        "success_raw": len(all_available),
+        "success": len(curated),
+        "failed": len(results_list) - len(all_available),
+        "countries": len(countries),
+        "residential_est": sum(1 for node in curated if node.get("residential") == "residential"),
+        "datacenter_est": sum(1 for node in curated if node.get("residential") == "datacenter"),
+        "unknown_est": sum(1 for node in curated if node.get("residential") == "unknown"),
+        "history_nodes": history_count,
+        "blacklist_skipped": blacklist_skipped,
+        "purity_avg": int(round(sum(scored_purity) / max(1, len(scored_purity)))) if scored_purity else 0,
+        "latency_avg_ms": int(round(sum(scored_lat) / max(1, len(scored_lat)))) if scored_lat else 0,
+        "speed_avg_mbps": round(sum(scored_spd) / max(1, len(scored_spd)), 1) if scored_spd else 0.0,
+    }
+
+    by_country: dict[str, dict[str, Any]] = {}
+    for name, group in countries.items():
+        group["count"] = len(group["nodes"])
+        group["residential"] = sum(1 for node in group["nodes"] if node.get("residential") == "residential")
+        group["datacenter"] = sum(1 for node in group["nodes"] if node.get("residential") == "datacenter")
+        group["unknown"] = sum(1 for node in group["nodes"] if node.get("residential") == "unknown")
+        group["nodes"].sort(key=_node_sort_key)
+        by_country[name] = group
+
+    return {
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "source": source,
+        "stats": stats,
+        "countries": by_country,
+        "available": curated,
+        "node_stats": node_stats or {},
+    }
+
+
+def _pick_entry(edge_hosts: list[str], ports: list[int], index: int) -> str:
+    """按序号轮转已测活的优质 CF 入口与端口."""
+    host = edge_hosts[index % len(edge_hosts)]
+    if not ports:
+        return host
+    port = ports[index % len(ports)]
+    base, sep, _ = host.rpartition(":")
+    if not sep:
+        return f"{host}:{port}"
+    return f"{base}:{port}"
+
+
+def format_node_entries(
+    nodes: list[dict[str, Any]], edge_hosts: list[str], ports: list[int] | None = None
+) -> list[dict[str, Any]]:
+    """为精选节点生成统一命名与入口分配 (供 nodes.txt / nodes-lite.txt / clash.yaml 共享)."""
+    if not edge_hosts:
+        raise OutputError("优选入口池为空, 无法生成节点清单")
+    ports = ports or [443]
+    labels = dict(NETWORK_BUCKETS)
+
+    # 按国家优先度 + 节点体验分排序
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for node in nodes:
+        code = str(node.get("country_code") or "?").upper()
+        grouped.setdefault(code, []).append(node)
+
+    ordered_codes = sorted(
+        grouped.keys(),
+        key=lambda c: (_REGION_PRIORITY.get(c, 50), -len(grouped[c]), c),
+    )
+
+    entries: list[dict[str, Any]] = []
+    idx = 0
+    for code in ordered_codes:
+        zh = COUNTRY_ZH.get(code) or (code if code != "?" else "未知")
+        counters = {kind: 0 for kind, _ in NETWORK_BUCKETS}
+        for node in sorted(grouped[code], key=_node_sort_key):
+            kind = node.get("residential") or "unknown"
+            if kind not in labels:
+                kind = "unknown"
+            counters[kind] += 1
+            entry = _pick_entry(edge_hosts, ports, idx)
+            idx += 1
+
+            fraud = (node.get("purity") or {}).get("scamalytics")
+            fraud_suffix = f"-F{int(round(float(fraud)))}" if isinstance(fraud, (int, float)) else ""
+            quality = node.get("quality")
+            quality_suffix = f"-Q{int(round(float(quality)))}" if isinstance(quality, (int, float)) else ""
+            speed = float(node.get("speed_mbps") or 0.0)
+            speed_suffix = f"-{int(round(speed))}M" if speed >= 1 else ""
+
+            label = f"{zh}-{labels[kind]}-{counters[kind]:02d}{quality_suffix}{fraud_suffix}{speed_suffix}"
+            sstp = f"sstp://vpn:vpn@{node['host']}:{node['port']}"
+            entries.append(
+                {
+                    "entry": entry,
+                    "label": label,
+                    "sstp": sstp,
+                    "line": f"{entry}#{label}${sstp}",
+                    "country_code": code,
+                    "country_zh": zh,
+                    "node": node,
+                }
+            )
+    return entries
+
+
+def build_nodes_text(
+    data: dict[str, Any],
+    edge_hosts: list[str],
+    ports: list[int] | None = None,
+    limit: int = 0,
+) -> str:
+    """生成纯节点行: 每行 = 入口地址#国家-类别-序号-Q质量-F风险-带宽M$sstp://vpn:vpn@host:port."""
+    available = list(data.get("available") or [])
+    if limit > 0 and len(available) > limit:
+        available = sorted(available, key=_node_sort_key)[:limit]
+    entries = format_node_entries(available, edge_hosts, ports)
+    return "\n".join(item["line"] for item in entries) + "\n"
+
+
+def _render_html(template_path: str) -> str:
+    if os.path.exists(template_path):
+        with open(template_path, "r", encoding="utf-8") as handle:
+            return handle.read()
+    return (
+        "<html><head><meta charset='utf-8'><title>VPN Gate SSTP 节点</title></head>"
+        "<body><h1>VPN Gate SSTP 节点</h1><pre id='out'></pre></body>"
+        "<script>fetch('data.json').then(r=>r.json()).then(d=>out.textContent=JSON.stringify(d.stats))"
+        ".catch(e=>out.textContent='加载失败:'+e)</script></html>"
+    )
+
+
+def output_dir(cfg: Config) -> str:
+    """产物目录: 配置了 SECRET_KEY 时发布到 public/<SECRET_KEY>/."""
+    return os.path.join(cfg.public_dir, cfg.secret_key) if cfg.secret_key else cfg.public_dir
+
+
+def write_outputs(cfg: Config, data: dict[str, Any], edge_hosts: list[str]) -> list[str]:
+    """写出全部产物 (data.json / index.html / nodes.txt / nodes-lite.txt / 可选 clash.yaml)."""
+    out_dir = output_dir(cfg)
+    os.makedirs(out_dir, exist_ok=True)
+    written: list[str] = []
+
+    data_path = os.path.join(out_dir, "data.json")
+    with open(data_path, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, ensure_ascii=False, indent=1)
+    written.append(data_path)
+
+    html_path = os.path.join(out_dir, "index.html")
+    with open(html_path, "w", encoding="utf-8") as handle:
+        handle.write(_render_html(cfg.template_html))
+    written.append(html_path)
+
+    nodes_path = os.path.join(out_dir, "nodes.txt")
+    with open(nodes_path, "w", encoding="utf-8") as handle:
+        handle.write(build_nodes_text(data, edge_hosts, cfg.edge_ports))
+    written.append(nodes_path)
+
+    lite_path = os.path.join(out_dir, "nodes-lite.txt")
+    with open(lite_path, "w", encoding="utf-8") as handle:
+        handle.write(build_nodes_text(data, edge_hosts, cfg.edge_ports, limit=cfg.lite_total_nodes))
+    written.append(lite_path)
+
+    # 若配置了 EDT_DOMAIN + EDT_UUID (通过 Actions Secrets), 直接生成轻量原生 Mihomo/Clash 订阅!
+    if cfg.edt_domain and cfg.edt_uuid:
+        entries = format_node_entries(list(data.get("available") or []), edge_hosts, cfg.edge_ports)
+        clash_path = os.path.join(out_dir, "clash.yaml")
+        with open(clash_path, "w", encoding="utf-8") as handle:
+            handle.write(clash_export.build_clash_yaml(entries, cfg))
+        written.append(clash_path)
+
+    return written

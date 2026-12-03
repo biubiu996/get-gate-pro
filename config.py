@@ -1,0 +1,274 @@
+"""配置加载: 只读取环境变量与数据文件, 不在 import 时执行解析.
+
+优化重点:
+- 引入实测体验硬门槛 (最小带宽/最大全链延迟/最大抖动/最大负载/最小时长)
+- 引入输出总量与单国数量上限 (彻底解决 Clash 导入 250+ 节点卡顿问题)
+- 引入优选入口 CF 网段校验与 TCP+TLS 测活上限
+- 可选直接导出原生轻量 Mihomo/Clash 订阅 (clash.yaml), 避免第三方转换 2 万行规则膨胀
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass, field
+from typing import Mapping
+
+DEFAULT_SITE_URL = "https://biubiu996.github.io/get-gate-pro"
+SECRET_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
+_SECTION_RE = re.compile(r"^#\s*section\s*:\s*(ct|cu|cmcc|extra)\s*$", re.I)
+
+
+class ConfigError(ValueError):
+    """配置非法, 调用方应终止运行."""
+
+
+@dataclass(frozen=True)
+class Config:
+    """一次运行所需的全部配置 (不可变)."""
+
+    repo_dir: str
+    public_dir: str
+    template_html: str
+    edge_hosts_file: str
+    optimal_apis_file: str
+
+    vpngate_api: str
+    vpngate_mirror: str
+    http_timeout: int
+
+    worker_check_url: str = field(repr=False)
+    concurrency: int
+    check_timeout: float
+    max_check_nodes: int
+    check_retries: int
+    sstp_probe: bool
+    sstp_rescue: bool
+    sstp_probe_timeout: float
+    check_samples: int
+    purity_check: bool
+    purity_timeout: float
+    purity_max_new: int
+    node_blacklist_fails: int
+    blacklist_skip_hours: float
+    stats_ttl_days: int
+
+    # 实测体验硬门槛 (解决"CI 测得通, 实际用卡死"的核心筛选)
+    min_speed_mbps: float = 15.0
+    max_worker_latency_ms: int = 1800
+    max_jitter_ms: int = 600
+    max_sessions: int = 80
+    min_uptime_minutes: int = 30
+    max_fraud_score: int = 75
+
+    # 输出规模控制 (解决 Clash 导入订阅卡顿 & load-balance 风暴)
+    max_nodes_per_country: int = 8
+    max_total_nodes: int = 40
+    lite_total_nodes: int = 15
+    history_max_keep: int = 40
+
+    # 优选入口校验与精简
+    optimal_apis: list[str] = field(default_factory=list)
+    optimal_api_timeout: float = 12.0
+    edge_probe: bool = True
+    edge_probe_timeout: float = 3.0
+    edge_max_latency_ms: int = 450
+    max_edge_hosts: int = 12
+
+    edge_hosts: list[str] = field(default_factory=list)
+    edge_hosts_extra: list[str] = field(default_factory=list)
+    edge_ports: list[int] = field(default_factory=lambda: [443])
+    hosts_entry: str = ""
+
+    # 可选: 原生轻量 Mihomo/Clash 订阅直出 (仅从 Secrets 读取, 绝不写进仓库)
+    edt_domain: str = ""
+    edt_uuid: str = field(default="", repr=False)
+    edt_ws_path: str = "/"
+    custom_direct_domains: list[str] = field(default_factory=list)
+
+    secret_key: str = field(default="", repr=False)
+    site_url: str = DEFAULT_SITE_URL
+    nodes_url: str = ""
+    previous_data_url: str = ""
+    blacklist_url: str = ""
+    blacklist_file: str = ""
+
+    def validate(self) -> None:
+        """校验必须项, 失败抛 ConfigError."""
+        if not self.worker_check_url:
+            raise ConfigError(
+                "未配置检测 Worker: 请设置环境变量 CHECK_WORKER (本地) 或 GitHub Actions Secret DOMAIN"
+            )
+        if self.secret_key and not SECRET_KEY_RE.fullmatch(self.secret_key):
+            raise ConfigError("SECRET_KEY 非法: 仅允许 A-Z a-z 0-9 _ -, 长度 16-64")
+
+
+def split_list(*values: str) -> list[str]:
+    """把逗号/空白分隔的配置拆成去重列表 (保持顺序)."""
+    items: list[str] = []
+    for value in values:
+        for item in re.split(r"[\s,]+", value or ""):
+            if item and item not in items:
+                items.append(item)
+    return items
+
+
+def _parse_bool(raw: str, default: bool) -> bool:
+    if not raw:
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+def _parse_ports(raw: str) -> list[int]:
+    """解析 EDGE_PORTS (逗号/空白分隔), 非法值忽略; 空则回退 443."""
+    ports: list[int] = []
+    for item in re.split(r"[\s,]+", raw or ""):
+        if not item:
+            continue
+        try:
+            port = int(item)
+        except ValueError:
+            continue
+        if 1 <= port <= 65535 and port not in ports:
+            ports.append(port)
+    return ports or [443]
+
+
+def read_list_file(path: str) -> list[str]:
+    """读取一行一个的列表文件, 忽略空行与 # 注释."""
+    items: list[str] = []
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                items.append(line)
+    except FileNotFoundError:
+        return []
+    return items
+
+
+def read_api_file(path: str) -> dict[str, list[str]]:
+    """读取优选 API 文件, 支持 `# section: ct|cu|cmcc|extra` 分组."""
+    sections: dict[str, list[str]] = {}
+    current = "extra"
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                if line.startswith("#"):
+                    matched = _SECTION_RE.match(line)
+                    if matched:
+                        current = matched.group(1).lower()
+                    continue
+                sections.setdefault(current, []).append(line)
+    except FileNotFoundError:
+        return {}
+    return sections
+
+
+def _env_value(env: Mapping[str, str], key: str, default: str = "") -> str:
+    return (env.get(key) or default).strip()
+
+
+def load_config(env: Mapping[str, str] | None = None, repo_dir: str | None = None) -> Config:
+    """从环境变量与数据文件构建配置 (供 main 调用)."""
+    env = os.environ if env is None else env
+    repo_dir = repo_dir or os.path.dirname(os.path.abspath(__file__))
+
+    edge_hosts_file = os.path.join(repo_dir, "edge_hosts.txt")
+    optimal_apis_file = os.path.join(repo_dir, "optimal_apis.txt")
+
+    default_hosts = read_list_file(edge_hosts_file)
+    hosts_raw = env.get("EDGE_HOSTS")
+    edge_hosts = split_list(hosts_raw) if hosts_raw is not None else default_hosts
+
+    api_sections = read_api_file(optimal_apis_file)
+    legacy_api = _env_value(env, "OPTIMAL_API")
+    if legacy_api:
+        optimal_apis = split_list(legacy_api)
+    else:
+        groups: list[str] = []
+        for section in ("ct", "cu", "cmcc", "extra"):
+            raw = env.get(f"OPTIMAL_API_{section.upper()}")
+            groups.extend(split_list(raw) if raw is not None else api_sections.get(section, []))
+        optimal_apis = split_list(",".join(groups))
+
+    secret_key = _env_value(env, "SECRET_KEY")
+    site_url = _env_value(env, "SITE_URL", DEFAULT_SITE_URL).rstrip("/")
+    nodes_url = _env_value(env, "NODES_URL") or (
+        f"{site_url}/{(secret_key + '/') if secret_key else ''}nodes.txt"
+    )
+    previous_data_url = _env_value(env, "PREVIOUS_DATA_URL") or (
+        f"{site_url}/{(secret_key + '/') if secret_key else ''}data.json"
+    )
+
+    return Config(
+        repo_dir=repo_dir,
+        public_dir=_env_value(env, "PUBLIC_DIR") or os.path.join(repo_dir, "public"),
+        template_html=os.path.join(repo_dir, "web", "index.html"),
+        edge_hosts_file=edge_hosts_file,
+        optimal_apis_file=optimal_apis_file,
+        vpngate_api=_env_value(env, "VPNGATE_API", "https://www.vpngate.net/api/iphone/"),
+        vpngate_mirror=_env_value(
+            env,
+            "VPNGATE_MIRROR",
+            "https://raw.githubusercontent.com/fdciabdul/Vpngate-Scraper-API/main/json/data.json",
+        ),
+        http_timeout=int(_env_value(env, "HTTP_TIMEOUT", "45")),
+        worker_check_url=_env_value(env, "CHECK_WORKER"),
+        concurrency=max(1, int(_env_value(env, "CHECK_CONCURRENCY", "24"))),
+        check_timeout=float(_env_value(env, "CHECK_TIMEOUT", "18")),
+        max_check_nodes=int(_env_value(env, "MAX_CHECK_NODES", "120")),
+        check_retries=max(0, int(_env_value(env, "CHECK_RETRIES", "1"))),
+        sstp_probe=_parse_bool(_env_value(env, "SSTP_PROBE", "0"), False),
+        sstp_rescue=_parse_bool(_env_value(env, "SSTP_RESCUE", "0"), False),
+        sstp_probe_timeout=float(_env_value(env, "SSTP_PROBE_TIMEOUT", "6")),
+        check_samples=min(5, max(1, int(_env_value(env, "CHECK_SAMPLES", "2")))),
+        purity_check=_parse_bool(_env_value(env, "PURITY_CHECK", "1"), True),
+        purity_timeout=float(_env_value(env, "PURITY_TIMEOUT", "10")),
+        purity_max_new=max(0, int(_env_value(env, "PURITY_MAX_NEW", "80"))),
+        node_blacklist_fails=max(0, int(_env_value(env, "NODE_BLACKLIST_FAILS", "4"))),
+        blacklist_skip_hours=max(0.0, float(_env_value(env, "BLACKLIST_SKIP_HOURS", "24"))),
+        stats_ttl_days=max(1, int(_env_value(env, "STATS_TTL_DAYS", "7"))),
+        min_speed_mbps=max(0.0, float(_env_value(env, "MIN_SPEED_MBPS", "15"))),
+        max_worker_latency_ms=max(0, int(_env_value(env, "MAX_WORKER_LATENCY_MS", "1800"))),
+        max_jitter_ms=max(0, int(_env_value(env, "MAX_JITTER_MS", "600"))),
+        max_sessions=max(0, int(_env_value(env, "MAX_SESSIONS", "80"))),
+        min_uptime_minutes=max(0, int(_env_value(env, "MIN_UPTIME_MINUTES", "30"))),
+        max_fraud_score=max(0, int(_env_value(env, "MAX_FRAUD_SCORE", "75"))),
+        max_nodes_per_country=max(0, int(_env_value(env, "MAX_NODES_PER_COUNTRY", "8"))),
+        max_total_nodes=max(0, int(_env_value(env, "MAX_TOTAL_NODES", "40"))),
+        lite_total_nodes=max(1, int(_env_value(env, "LITE_TOTAL_NODES", "15"))),
+        history_max_keep=max(0, int(_env_value(env, "HISTORY_MAX_KEEP", "40"))),
+        optimal_apis=optimal_apis,
+        optimal_api_timeout=float(_env_value(env, "OPTIMAL_API_TIMEOUT", "12")),
+        edge_probe=_parse_bool(_env_value(env, "EDGE_PROBE", "1"), True),
+        edge_probe_timeout=float(_env_value(env, "EDGE_PROBE_TIMEOUT", "3")),
+        edge_max_latency_ms=max(50, int(_env_value(env, "EDGE_MAX_LATENCY_MS", "450"))),
+        max_edge_hosts=max(1, int(_env_value(env, "MAX_EDGE_HOSTS", "12"))),
+        edge_hosts=edge_hosts,
+        edge_hosts_extra=split_list(_env_value(env, "EDGE_HOSTS_EXTRA")),
+        edge_ports=_parse_ports(_env_value(env, "EDGE_PORTS", "443")),
+        hosts_entry=_env_value(env, "HOSTS_ENTRY"),
+        edt_domain=_env_value(env, "EDT_DOMAIN"),
+        edt_uuid=_env_value(env, "EDT_UUID"),
+        edt_ws_path=_env_value(env, "EDT_WS_PATH", "/") or "/",
+        custom_direct_domains=split_list(_env_value(env, "CUSTOM_DIRECT_DOMAINS")),
+        secret_key=secret_key,
+        site_url=site_url,
+        nodes_url=nodes_url,
+        previous_data_url=previous_data_url,
+        blacklist_url=_env_value(env, "BLACKLIST_URL"),
+        blacklist_file=_env_value(env, "BLACKLIST_FILE") or os.path.join(repo_dir, "blacklist.txt"),
+    )
+
+
+def mask_secret(text: str, secret: str) -> str:
+    """日志脱敏: 把密钥替换为 ****."""
+    if not secret:
+        return text
+    return text.replace(secret, "****")

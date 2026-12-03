@@ -1,0 +1,18 @@
+[project]
+name = "get-gate-pro"
+version = "2.0.0"
+description = "High-stability VPN Gate SSTP collector, Cloudflare Anycast edge validator, and lightweight Mihomo/Clash subscription builder"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "requests>=2.32.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
