@@ -37,6 +37,7 @@ jobs:
         run: uv run python vpngate.py
         env:
           CHECK_WORKER: ${{ secrets.DOMAIN }}
+          UPSTREAM_DATA_URL: ${{ secrets.UPSTREAM_DATA_URL }}
           SECRET_KEY: ${{ secrets.SECRET_KEY }}
           EDT_DOMAIN: ${{ secrets.EDT_DOMAIN }}
           EDT_UUID: ${{ secrets.EDT_UUID }}

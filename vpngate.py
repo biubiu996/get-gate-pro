@@ -89,7 +89,10 @@ def main() -> None:
     edge_executor = ThreadPoolExecutor(max_workers=1)
     edge_future = edge_executor.submit(edge.build_edge_pool, cfg)
     try:
-        results = checker.check_all(unique_nodes, session, cfg)
+        if cfg.worker_check_url:
+            results = checker.check_all(unique_nodes, session, cfg)
+        else:
+            results = checker.check_from_upstream(cfg.upstream_data_url, sstp_nodes, session, cfg)
         edge_hosts = edge_future.result()
     finally:
         edge_executor.shutdown(wait=True)

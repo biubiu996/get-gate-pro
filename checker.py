@@ -314,3 +314,119 @@ def check_all(nodes: list[dict[str, Any]], session: requests.Session, cfg: Confi
         for future in as_completed(futures):
             results.append(future.result())
     return results
+
+
+def check_from_upstream(
+    upstream_url: str,
+    live_nodes: list[dict[str, Any]],
+    session: requests.Session,
+    cfg: Config,
+) -> list[dict[str, Any]]:
+    """混合精炼模式: 拉取上游 Worker 校验产物, 剔除僵尸/恢复真实 worker_latency_ms,
+    合并实时 VPN Gate 带宽/负载/在线时长, 并对候选做真实多样本 SSTP 存活复检."""
+    resp = session.get(
+        upstream_url, timeout=cfg.http_timeout, headers={"User-Agent": "Mozilla/5.0 (gate-checker/2.0)"}
+    )
+    resp.raise_for_status()
+    payload = resp.json()
+    raw_avail = payload.get("available") if isinstance(payload, dict) else []
+    if not isinstance(raw_avail, list):
+        return []
+
+    live_by_key = {f"{str(n['host']).lower()}:{int(n['port'])}": n for n in live_nodes}
+    candidates: list[dict[str, Any]] = []
+    skipped_zombie = 0
+    for item in raw_avail:
+        if not isinstance(item, dict):
+            continue
+        # 严格剔除仅靠空握手复活的僵尸节点, 只保留真正经 Worker 校验有出口 IP 的节点!
+        if item.get("verified_by") == "sstp_probe" or not (item.get("exit") or {}).get("ip"):
+            skipped_zombie += 1
+            continue
+        host = str(item.get("host") or "").strip().lower()
+        try:
+            port = int(item.get("port"))
+        except (TypeError, ValueError):
+            continue
+        if not host or not (1 <= port <= 65535):
+            continue
+
+        # 还原被旧版覆盖掉的真实 Worker 全链延迟!
+        real_wlat = item.get("worker_latency_ms")
+        if not isinstance(real_wlat, (int, float)) or real_wlat <= 0:
+            real_wlat = item.get("latency_ms")
+
+        rec = dict(item)
+        rec["host"] = host
+        rec["port"] = port
+        rec["worker_latency_ms"] = int(round(float(real_wlat))) if isinstance(real_wlat, (int, float)) else None
+        rec["latency_ms"] = rec["worker_latency_ms"]
+
+        # 合并实时 VPN Gate 带宽 / 在线人数 / 在线时长元数据
+        key = f"{host}:{port}"
+        live = live_by_key.get(key)
+        if live:
+            for f in ("speed_mbps", "sessions", "uptime_min", "vpngate_score", "vpngate_ping_ms"):
+                rec[f] = live.get(f, 0)
+            rec["in_live_vpngate"] = True
+        else:
+            rec.setdefault("speed_mbps", 0.0)
+            rec.setdefault("sessions", 0)
+            rec.setdefault("uptime_min", 0)
+            rec["in_live_vpngate"] = False
+
+        # 预过滤: 若实测带宽/负载/延迟明显超标直接跳过复检
+        spd = float(rec.get("speed_mbps") or 0.0)
+        if cfg.min_speed_mbps > 0 and spd > 0 and spd < cfg.min_speed_mbps:
+            continue
+        if cfg.max_sessions > 0 and int(rec.get("sessions") or 0) > cfg.max_sessions:
+            continue
+        if cfg.max_worker_latency_ms > 0 and isinstance(rec["worker_latency_ms"], int) and rec["worker_latency_ms"] > cfg.max_worker_latency_ms:
+            continue
+        candidates.append(rec)
+
+    # 优先复检在最新 VPN Gate 在线且高带宽低延迟的节点
+    candidates.sort(
+        key=lambda n: (
+            0 if n.get("in_live_vpngate") else 1,
+            -(float(n.get("speed_mbps") or 0.0)),
+            int(n.get("worker_latency_ms") or 99999),
+        )
+    )
+    if cfg.max_check_nodes > 0:
+        candidates = candidates[: cfg.max_check_nodes]
+
+    log.info(
+        "上游精炼模式: 原始 %d -> 剔除僵尸 %d & 超标后留 %d, 开始现场 2 样本 SSTP 存活复检",
+        len(raw_avail),
+        skipped_zombie,
+        len(candidates),
+    )
+
+    def _verify_live(item: dict[str, Any]) -> dict[str, Any]:
+        samples: list[float] = []
+        for _ in range(max(1, cfg.check_samples)):
+            try:
+                ms, resp_bytes = probe_sstp(item["host"], item["port"], cfg.sstp_probe_timeout)
+                if b"HTTP/" in resp_bytes and b" 200" in resp_bytes:
+                    samples.append(ms)
+            except Exception:
+                break
+        if len(samples) >= max(1, cfg.check_samples):
+            item["success"] = True
+            item["status"] = "success"
+            item["probe_latency_ms"] = round(statistics.median(samples))
+            item["jitter_ms"] = round(max(samples) - min(samples)) if len(samples) > 1 else 0
+            item["checked_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        else:
+            item["success"] = False
+            item["status"] = "failed"
+            item["error"] = "live SSTP recheck failed"
+        return item
+
+    verified: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=cfg.concurrency) as pool:
+        futures = [pool.submit(_verify_live, item) for item in candidates]
+        for fut in as_completed(futures):
+            verified.append(fut.result())
+    return verified

@@ -38,6 +38,7 @@ class Config:
     http_timeout: int
 
     worker_check_url: str = field(repr=False)
+    upstream_data_url: str = field(default="", repr=False)
     concurrency: int
     check_timeout: float
     max_check_nodes: int
@@ -95,9 +96,9 @@ class Config:
 
     def validate(self) -> None:
         """校验必须项, 失败抛 ConfigError."""
-        if not self.worker_check_url:
+        if not self.worker_check_url and not self.upstream_data_url:
             raise ConfigError(
-                "未配置检测 Worker: 请设置环境变量 CHECK_WORKER (本地) 或 GitHub Actions Secret DOMAIN"
+                "未配置检测源: 请设置 CHECK_WORKER (Secret DOMAIN) 或 UPSTREAM_DATA_URL (Secret UPSTREAM_DATA_URL)"
             )
         if self.secret_key and not SECRET_KEY_RE.fullmatch(self.secret_key):
             raise ConfigError("SECRET_KEY 非法: 仅允许 A-Z a-z 0-9 _ -, 长度 16-64")
@@ -220,6 +221,7 @@ def load_config(env: Mapping[str, str] | None = None, repo_dir: str | None = Non
         ),
         http_timeout=int(_env_value(env, "HTTP_TIMEOUT", "45")),
         worker_check_url=_env_value(env, "CHECK_WORKER"),
+        upstream_data_url=_env_value(env, "UPSTREAM_DATA_URL"),
         concurrency=max(1, int(_env_value(env, "CHECK_CONCURRENCY", "24"))),
         check_timeout=float(_env_value(env, "CHECK_TIMEOUT", "18")),
         max_check_nodes=int(_env_value(env, "MAX_CHECK_NODES", "120")),
