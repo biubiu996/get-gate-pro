@@ -38,7 +38,7 @@ class Config:
     http_timeout: int
 
     worker_check_url: str = field(repr=False)
-    upstream_data_url: str = field(default="", repr=False)
+    upstream_data_url: str = field(repr=False)
     concurrency: int
     check_timeout: float
     max_check_nodes: int
