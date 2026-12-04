@@ -1,12 +1,9 @@
-"""IP 纯净度 (Scamalytics) + 面向真实浏览体验的综合质量评分引擎.
+"""IP 纯净度 (Scamalytics) + 原版口径综合质量评分引擎 (F=欺诈分越低越纯, Q=0-10综合质量).
 
-旧版缺陷:
-- 旧版延迟 <=800ms 就给 10/10 满分, 且排序把 fraud=0 放死第一, 导致 0.5Mbps / 3000ms 蜗牛机霸榜
-新版综合质量分 (0-100 精确排序, 换算 0-10 展示为 Q0-Q10):
-- 带宽与负载能力 (30%): 综合 VPN Gate 实测带宽 (Mbps) 与并发连接数 (sessions)
-- 实测全链延迟与抖动 (25%): <=350ms 满分, 800ms 约 6 分, >=2000ms 0 分, 高抖动额外扣分
-- IP 纯净度 / 欺诈风险 (25%): Scamalytics (100 - fraud)
-- 网络类型与长期稳定率 (20%): 住宅属性 + 持续在线时长 + 历史可用率 (ok/seen)
+评分口径 (与原仓库完全一致, 延迟曲线适配真实 SSTP 全链耗时):
+- F<数字>: Scamalytics 欺诈分 (0-100, 0 最纯净)
+- Q<数字>: 综合质量分 0-10 = 风险 45% + 类型 25% + 延迟 15% + 解锁潜力 15%
+  (仅在拿到实时带宽且低速/拥挤时做轻微修正, 缺失带宽数据时绝不无故扣分)
 """
 
 from __future__ import annotations
@@ -65,77 +62,67 @@ def _speed_load_score(speed_mbps: Any, sessions: Any) -> float:
 
 
 def _latency_score(latency_ms: Any, jitter_ms: Any = None) -> float:
-    """贴近真实 SSTP 全链握手体感的延迟与抖动评分 (0-10).
+    """延迟与抖动评分 (0-10): 适配 CF Worker 完整 SSTP 全链耗时.
 
-    CF Worker 全链检测包含完整 TLS+SSTP+PPP+HTTP 多次往返:
-    - 近端/极速节点 <=1500ms 满分
-    - 跨太平洋优质日韩/亚太节点 2800-4200ms 区分在 5.5-8.5 分
-    - 劣化慢速尾部 >=5500ms 归零
+    - <=1500ms: 10.0
+    - 3500ms (跨太平洋优质日韩): 8.5
+    - 4500ms (亚太/欧美正常): 7.0
+    - 5600ms (东南亚/澳新正常): 5.0
+    - >=8000ms: 0.0
     """
     if not isinstance(latency_ms, (int, float)) or latency_ms <= 0:
-        return 3.0
+        return 6.0
     ms = float(latency_ms)
     if ms <= 1500:
         base = 10.0
     elif ms <= 3500:
-        base = 10.0 - (ms - 1500.0) / 2000.0 * 2.5  # 3500ms -> 7.5
+        base = 10.0 - (ms - 1500.0) / 2000.0 * 1.5   # 3500ms -> 8.5
     elif ms <= 4500:
-        base = 7.5 - (ms - 3500.0) / 1000.0 * 3.0   # 4500ms -> 4.5
-    elif ms <= 5500:
-        base = 4.5 - (ms - 4500.0) / 1000.0 * 3.0   # 5500ms -> 1.5
+        base = 8.5 - (ms - 3500.0) / 1000.0 * 1.5    # 4500ms -> 7.0
+    elif ms <= 5600:
+        base = 7.0 - (ms - 4500.0) / 1100.0 * 2.0    # 5600ms -> 5.0
+    elif ms <= 8000:
+        base = 5.0 - (ms - 5600.0) / 2400.0 * 5.0    # 8000ms -> 0.0
     else:
-        base = max(0.0, 1.5 - (ms - 5500.0) / 1500.0 * 1.5)
+        base = 0.0
 
     jitter = float(jitter_ms or 0.0)
-    jitter_penalty = min(2.5, max(0.0, (jitter - 350.0) / 350.0)) if jitter > 350 else 0.0
+    jitter_penalty = min(2.0, max(0.0, (jitter - 400.0) / 400.0)) if jitter > 400 else 0.0
     return max(0.0, min(10.0, base - jitter_penalty))
 
 
-def _stability_type_score(node: dict[str, Any]) -> float:
-    """网络类型 (住宅优先) + 持续在线时长 + 历史可用率 + 实时在榜加权综合评分 (0-10)."""
-    kind = node.get("residential") or "unknown"
-    type_pts = {"residential": 10.0, "unknown": 6.0, "datacenter": 4.0}.get(kind, 6.0)
-
-    uptime_min = int(node.get("uptime_min") or 0)
-    if uptime_min >= 1440:      # >= 24h
-        up_pts = 10.0
-    elif uptime_min >= 360:     # >= 6h
-        up_pts = 8.0
-    elif uptime_min >= 60:      # >= 1h
-        up_pts = 6.0
-    elif uptime_min > 0:
-        up_pts = 3.5
-    else:
-        up_pts = 6.0
-
-    rate = node.get("stability_rate")
-    hist_pts = float(rate) * 10.0 if isinstance(rate, (int, float)) else 7.0
-    score = 0.50 * type_pts + 0.25 * up_pts + 0.25 * hist_pts
-    if node.get("in_live_vpngate") is True:
-        score = min(10.0, score + 1.0)
-    elif node.get("in_live_vpngate") is False:
-        score = max(0.0, score - 1.5)
-    return score
-
-
 def quality_score_100(node: dict[str, Any]) -> int:
-    """精确 0-100 综合体验评分 (用于高区分度排序)."""
-    speed_s = _speed_load_score(node.get("speed_mbps"), node.get("sessions"))
-    lat_s = _latency_score(node.get("worker_latency_ms") or node.get("latency_ms"), node.get("jitter_ms"))
-    stab_s = _stability_type_score(node)
+    """原仓库口径综合质量分 (0-100 精度, 用于换算 Q0-Q10).
 
+    权重与原版完全一致: 风险 45% + 类型 25% + 延迟 15% + 解锁潜力 15%.
+    仅当具备真实实时带宽数据时, 才额外用 15% 权重微调速度/负载, 缺失时不扣分.
+    """
     fraud = (node.get("purity") or {}).get("scamalytics")
     if isinstance(fraud, (int, float)):
         risk_s = max(0.0, min(10.0, (100.0 - float(fraud)) / 10.0))
     else:
-        risk_s = 6.0  # 未查到 Scamalytics 时中性处理
+        risk_s = 6.0
 
-    total_10 = 0.30 * speed_s + 0.25 * lat_s + 0.25 * risk_s + 0.20 * stab_s
+    kind = node.get("residential") or "unknown"
+    type_s = {"residential": 10.0, "datacenter": 4.0, "unknown": 6.0}.get(kind, 6.0)
+    unlock_s = {"residential": 10.0, "datacenter": 1.0, "unknown": 5.0}.get(kind, 5.0)
+    lat_s = _latency_score(node.get("worker_latency_ms") or node.get("latency_ms"), node.get("jitter_ms"))
+
+    core_10 = 0.45 * risk_s + 0.25 * type_s + 0.15 * lat_s + 0.15 * unlock_s
+    speed = float(node.get("speed_mbps") or 0.0)
+    if speed > 0:
+        speed_s = _speed_load_score(speed, node.get("sessions"))
+        total_10 = 0.85 * core_10 + 0.15 * speed_s
+    else:
+        total_10 = core_10
     return max(0, min(100, int(round(total_10 * 10.0))))
 
 
-def quality_score(node: dict[str, Any]) -> int:
-    """展示用 0-10 综合质量分 (Q0-Q10)."""
+def quality_score(node: dict[str, Any]) -> int | None:
+    """展示用 0-10 综合质量分 (Q0-Q10), 与原版一致."""
+    fraud = (node.get("purity") or {}).get("scamalytics")
+    if not isinstance(fraud, (int, float)):
+        return None
     return max(0, min(10, int(round(quality_score_100(node) / 10.0))))
 
 
@@ -189,7 +176,7 @@ def annotate(
             item["purity"] = merged[ip]
             annotated += 1
         item["quality_100"] = quality_score_100(item)
-        item["quality"] = max(0, min(10, int(round(item["quality_100"] / 10.0))))
+        item["quality"] = quality_score(item)
 
     log.info(
         "纯净度与体验评分: 历史复用 %d, 本轮新查 %d/%d, 已标注纯净度 %d 个节点",

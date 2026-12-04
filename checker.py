@@ -387,18 +387,44 @@ def check_from_upstream(
             continue
         candidates.append(rec)
 
-    # 优先复检亚太/欧美核心地区且在线高带宽低延迟节点
-    tier1 = {"JP", "KR", "SG", "HK", "TW", "US", "CA", "GB", "UK", "DE", "AU", "NL", "FR"}
-    candidates.sort(
-        key=lambda n: (
-            0 if str(n.get("country_code") or "").upper() in tier1 else 1,
-            0 if n.get("in_live_vpngate") else 1,
-            -(float(n.get("speed_mbps") or 0.0)),
+    # 按国家轮转挑选复检候选 (每国优先最干净/低延迟的节点, 彻底避免日韩占满配额把其他国家挤掉!)
+    by_cc: dict[str, list[dict[str, Any]]] = {}
+    for n in candidates:
+        cc = str(n.get("country_code") or "?").upper()
+        if cc == "CN":
+            continue
+        by_cc.setdefault(cc, []).append(n)
+
+    def _cand_key(n: dict[str, Any]) -> tuple[Any, ...]:
+        fraud = (n.get("purity") or {}).get("scamalytics")
+        has_f = isinstance(fraud, (int, float))
+        return (
+            0 if has_f else 1,
+            int(fraud) if has_f else 100,
+            0 if n.get("residential") == "residential" else 1,
             int(n.get("worker_latency_ms") or 99999),
         )
-    )
-    if cfg.max_check_nodes > 0:
-        candidates = candidates[: cfg.max_check_nodes]
+
+    for items in by_cc.values():
+        items.sort(key=_cand_key)
+
+    ordered_ccs = sorted(by_cc.keys(), key=lambda c: (len(by_cc[c]), _cand_key(by_cc[c][0])))
+    balanced: list[dict[str, Any]] = []
+    limit = cfg.max_check_nodes if cfg.max_check_nodes > 0 else len(candidates)
+    round_idx = 0
+    while len(balanced) < limit:
+        added = False
+        for cc in ordered_ccs:
+            bucket = by_cc[cc]
+            if round_idx < len(bucket):
+                balanced.append(bucket[round_idx])
+                added = True
+                if len(balanced) >= limit:
+                    break
+        if not added:
+            break
+        round_idx += 1
+    candidates = balanced
 
     log.info(
         "上游精炼模式: 原始 %d -> 剔除僵尸 %d & 超标后留 %d, 开始现场 2 样本 SSTP 存活复检",

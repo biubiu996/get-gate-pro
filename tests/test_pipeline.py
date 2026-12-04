@@ -72,8 +72,8 @@ def test_apply_probe_never_overwrites_worker_rtt_or_rescues_by_default():
 def test_filter_usable_results_drops_slow_and_high_jitter():
     cfg = config.load_config(env={"CHECK_WORKER": "https://w.example/check?sstp="})
     results = [
-        {"host": "good.opengw.net", "port": 443, "success": True, "worker_latency_ms": 3500, "jitter_ms": 200, "exit": {"ip": "1.2.3.4"}},
-        {"host": "slow.opengw.net", "port": 443, "success": True, "worker_latency_ms": 5200, "jitter_ms": 200, "exit": {"ip": "1.2.3.5"}},
+        {"host": "good.opengw.net", "port": 443, "success": True, "worker_latency_ms": 4800, "jitter_ms": 200, "exit": {"ip": "1.2.3.4"}},
+        {"host": "slow.opengw.net", "port": 443, "success": True, "worker_latency_ms": 6200, "jitter_ms": 200, "exit": {"ip": "1.2.3.5"}},
         {"host": "flappy.opengw.net", "port": 443, "success": True, "worker_latency_ms": 3500, "jitter_ms": 1600, "exit": {"ip": "1.2.3.6"}},
         {"host": "noip.opengw.net", "port": 443, "success": True, "worker_latency_ms": 300, "jitter_ms": 20, "exit": None},
     ]
@@ -82,24 +82,36 @@ def test_filter_usable_results_drops_slow_and_high_jitter():
     assert [r["host"] for r in results if r["success"]] == ["good.opengw.net"]
 
 
-def test_experience_ranking_beats_slow_zero_fraud_node():
-    fast_clean = {
-        "host": "fast.opengw.net", "port": 443, "residential": "residential",
-        "speed_mbps": 120.0, "sessions": 6, "uptime_min": 1800,
-        "worker_latency_ms": 240, "latency_ms": 240, "jitter_ms": 30,
-        "purity": {"purity": 92, "scamalytics": 8}, "stability_rate": 1.0,
+def test_original_fq_rules_and_sorting():
+    clean_res = {
+        "host": "clean.opengw.net", "port": 443, "residential": "residential",
+        "country_code": "JP", "country": "Japan",
+        "worker_latency_ms": 3400, "latency_ms": 3400, "jitter_ms": 120,
+        "purity": {"purity": 100, "scamalytics": 0},
     }
-    slow_zero_fraud = {
-        "host": "snail.opengw.net", "port": 443, "residential": "residential",
-        "speed_mbps": 2.0, "sessions": 70, "uptime_min": 40,
-        "worker_latency_ms": 5100, "latency_ms": 5100, "jitter_ms": 900,
-        "purity": {"purity": 100, "scamalytics": 0}, "stability_rate": 0.5,
+    clean_dc = {
+        "host": "dc.opengw.net", "port": 443, "residential": "datacenter",
+        "country_code": "JP", "country": "Japan",
+        "worker_latency_ms": 2200, "latency_ms": 2200, "jitter_ms": 80,
+        "purity": {"purity": 100, "scamalytics": 0},
     }
-    fast_clean["quality_100"] = purity.quality_score_100(fast_clean)
-    slow_zero_fraud["quality_100"] = purity.quality_score_100(slow_zero_fraud)
-    assert fast_clean["quality_100"] > slow_zero_fraud["quality_100"] + 25
-    ordered = sorted([slow_zero_fraud, fast_clean], key=output._node_sort_key)
-    assert ordered[0]["host"] == "fast.opengw.net"
+    higher_fraud = {
+        "host": "dirty.opengw.net", "port": 443, "residential": "residential",
+        "country_code": "JP", "country": "Japan",
+        "worker_latency_ms": 1500, "latency_ms": 1500, "jitter_ms": 50,
+        "purity": {"purity": 85, "scamalytics": 15},
+    }
+    for n in (clean_res, clean_dc, higher_fraud):
+        n["quality"] = purity.quality_score(n)
+    # 0 欺诈住宅即便无速度字段也应正常获得 Q10 (不再被压到 Q7)
+    assert clean_res["quality"] == 10
+    assert clean_dc["quality"] < clean_res["quality"]
+    # 原仓库排序规则: F 越低越靠前 -> 同 F 住宅优先于机房
+    ordered = sorted([higher_fraud, clean_dc, clean_res], key=output._node_sort_key)
+    assert [n["host"] for n in ordered] == ["clean.opengw.net", "dc.opengw.net", "dirty.opengw.net"]
+    # 原仓库命名顺序: 国家-类型-序号-F<欺诈>-Q<综合>
+    entries = output.format_node_entries([clean_res], ["104.17.149.220:443"])
+    assert entries[0]["label"] == "日本-住宅-01-F0-Q10"
 
 
 def test_curation_caps_nodes_and_exports_valid_clash_yaml():

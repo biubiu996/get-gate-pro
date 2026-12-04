@@ -55,18 +55,18 @@ class Config:
     stats_ttl_days: int
 
     # 实测体验硬门槛 (解决"CI 测得通, 实际用卡死"的核心筛选)
-    # 注: CF Worker 实测的是跨太平洋完整 SSTP(TLS+PPP+HTTP) 全链耗时 (日韩优质机约 3000-4300ms, 劣化尾部 >5000ms)
+    # 注: CF Worker 实测的是跨太平洋完整 SSTP(TLS+PPP+HTTP) 全链耗时 (日韩 3000-4300ms, 东南亚/澳新 4500-5300ms)
     min_speed_mbps: float = 15.0
-    max_worker_latency_ms: int = 4600
+    max_worker_latency_ms: int = 5600
     max_jitter_ms: int = 1200
     max_sessions: int = 80
     min_uptime_minutes: int = 30
-    max_fraud_score: int = 75
+    max_fraud_score: int = 45
 
-    # 输出规模控制 (解决 Clash 导入订阅卡顿 & load-balance 风暴)
-    max_nodes_per_country: int = 8
-    max_total_nodes: int = 40
-    lite_total_nodes: int = 15
+    # 输出规模控制 (兼顾国家丰富度与 Clash 轻量加载)
+    max_nodes_per_country: int = 6
+    max_total_nodes: int = 50
+    lite_total_nodes: int = 20
     history_max_keep: int = 40
 
     # 优选入口校验与精简
@@ -225,7 +225,7 @@ def load_config(env: Mapping[str, str] | None = None, repo_dir: str | None = Non
         upstream_data_url=_env_value(env, "UPSTREAM_DATA_URL"),
         concurrency=max(1, int(_env_value(env, "CHECK_CONCURRENCY", "24"))),
         check_timeout=float(_env_value(env, "CHECK_TIMEOUT", "18")),
-        max_check_nodes=int(_env_value(env, "MAX_CHECK_NODES", "120")),
+        max_check_nodes=int(_env_value(env, "MAX_CHECK_NODES", "160")),
         check_retries=max(0, int(_env_value(env, "CHECK_RETRIES", "1"))),
         sstp_probe=_parse_bool(_env_value(env, "SSTP_PROBE", "0"), False),
         sstp_rescue=_parse_bool(_env_value(env, "SSTP_RESCUE", "0"), False),
@@ -238,14 +238,14 @@ def load_config(env: Mapping[str, str] | None = None, repo_dir: str | None = Non
         blacklist_skip_hours=max(0.0, float(_env_value(env, "BLACKLIST_SKIP_HOURS", "24"))),
         stats_ttl_days=max(1, int(_env_value(env, "STATS_TTL_DAYS", "7"))),
         min_speed_mbps=max(0.0, float(_env_value(env, "MIN_SPEED_MBPS", "15"))),
-        max_worker_latency_ms=max(0, int(_env_value(env, "MAX_WORKER_LATENCY_MS", "4600"))),
+        max_worker_latency_ms=max(0, int(_env_value(env, "MAX_WORKER_LATENCY_MS", "5600"))),
         max_jitter_ms=max(0, int(_env_value(env, "MAX_JITTER_MS", "1200"))),
         max_sessions=max(0, int(_env_value(env, "MAX_SESSIONS", "80"))),
         min_uptime_minutes=max(0, int(_env_value(env, "MIN_UPTIME_MINUTES", "30"))),
-        max_fraud_score=max(0, int(_env_value(env, "MAX_FRAUD_SCORE", "75"))),
-        max_nodes_per_country=max(0, int(_env_value(env, "MAX_NODES_PER_COUNTRY", "8"))),
-        max_total_nodes=max(0, int(_env_value(env, "MAX_TOTAL_NODES", "40"))),
-        lite_total_nodes=max(1, int(_env_value(env, "LITE_TOTAL_NODES", "15"))),
+        max_fraud_score=max(0, int(_env_value(env, "MAX_FRAUD_SCORE", "45"))),
+        max_nodes_per_country=max(0, int(_env_value(env, "MAX_NODES_PER_COUNTRY", "6"))),
+        max_total_nodes=max(0, int(_env_value(env, "MAX_TOTAL_NODES", "50"))),
+        lite_total_nodes=max(1, int(_env_value(env, "LITE_TOTAL_NODES", "20"))),
         history_max_keep=max(0, int(_env_value(env, "HISTORY_MAX_KEEP", "40"))),
         optimal_apis=optimal_apis,
         optimal_api_timeout=float(_env_value(env, "OPTIMAL_API_TIMEOUT", "12")),

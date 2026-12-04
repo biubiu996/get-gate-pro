@@ -38,7 +38,7 @@ COUNTRY_ZH = {
     "TR": "土耳其", "UA": "乌克兰", "CZ": "捷克", "GR": "希腊", "PT": "葡萄牙",
     "FI": "芬兰", "NO": "挪威", "DK": "丹麦", "IE": "爱尔兰", "BE": "比利时",
     "AT": "奥地利", "HU": "匈牙利", "AR": "阿根廷", "CL": "智利", "CO": "哥伦比亚",
-    "NZ": "新西兰", "ZA": "南非", "IL": "以色列", "AE": "阿联酋", "SA": "沙特",
+    "NZ": "新西兰", "ZA": "南非", "IL": "以色列", "AE": "阿联酋", "SA": "沙特", "IR": "伊朗",
     "EG": "埃及", "HR": "克罗地亚", "BY": "白俄罗斯", "GD": "格林纳达",
     "LV": "拉脱维亚", "EE": "爱沙尼亚", "LT": "立陶宛", "SK": "斯洛伐克",
     "SI": "斯洛文尼亚", "BG": "保加利亚", "RS": "塞尔维亚", "GE": "格鲁吉亚",
@@ -53,31 +53,30 @@ NETWORK_BUCKETS = (
 )
 
 _TYPE_RANK = {"residential": 0, "datacenter": 1, "unknown": 2}
-# 亚太高频及主流欧美干净地区优先排在前面, 便于国内客户端默认直达低延迟可用区域
+# 常见热门地区靠前展示, 同时完整保留全球所有可用国家以保证国家丰富度
 _REGION_PRIORITY = {
-    "JP": 0, "SG": 1, "HK": 2, "TW": 3, "KR": 4, "US": 5, "GB": 6, "UK": 6,
-    "CA": 7, "DE": 8, "AU": 9, "NL": 10, "FR": 11, "CH": 12, "SE": 13,
+    "JP": 0, "KR": 1, "US": 2, "SG": 3, "HK": 4, "TW": 5, "GB": 6, "UK": 6,
+    "DE": 7, "FR": 8, "NL": 9, "CA": 10, "AU": 11, "TH": 12, "VN": 13,
+    "ID": 14, "IT": 15, "MX": 16, "AE": 17, "CH": 18, "SE": 19,
 }
-# 默认剔除受严厉地理封锁/高风控制裁的地区 (对 Google/AI/流媒体几乎不可用)
-_EXCLUDED_COUNTRIES = {"IR", "RU", "BY", "KP", "SY", "CU", "CN"}
+# 仅剔除中国大陆直连无意义节点, 其余所有海外国家均保留以丰富多地区选择
+_EXCLUDED_COUNTRIES = {"CN"}
 
 
 def _node_sort_key(node: dict[str, Any]) -> tuple[Any, ...]:
-    """综合实测体验优先排序: quality_100 降序 -> 实测全链延迟升序 -> 带宽降序 -> 住宅优先."""
-    q100 = node.get("quality_100")
-    has_q = isinstance(q100, (int, float))
+    """原仓库排序规则: 欺诈分 F 越低越靠前 -> 同分住宅优先 -> 实测延迟越低越靠前 -> 带宽降序 -> 无分排最后."""
+    fraud = (node.get("purity") or {}).get("scamalytics")
+    has_fraud = isinstance(fraud, (int, float))
     lat = node.get("worker_latency_ms")
     if lat is None:
         lat = node.get("latency_ms")
-    fraud = (node.get("purity") or {}).get("scamalytics")
     return (
-        0 if has_q else 1,
-        -(int(q100) if has_q else 0),
+        0 if has_fraud else 1,
+        int(round(float(fraud))) if has_fraud else 999,
+        _TYPE_RANK.get(node.get("residential") or "unknown", 2),
         lat is None,
         int(lat) if isinstance(lat, (int, float)) else 99999,
         -(float(node.get("speed_mbps") or 0.0)),
-        _TYPE_RANK.get(node.get("residential") or "unknown", 2),
-        int(fraud) if isinstance(fraud, (int, float)) else 100,
         node.get("host") or "",
     )
 
@@ -258,10 +257,9 @@ def format_node_entries(
             fraud_suffix = f"-F{int(round(float(fraud)))}" if isinstance(fraud, (int, float)) else ""
             quality = node.get("quality")
             quality_suffix = f"-Q{int(round(float(quality)))}" if isinstance(quality, (int, float)) else ""
-            speed = float(node.get("speed_mbps") or 0.0)
-            speed_suffix = f"-{int(round(speed))}M" if speed >= 1 else ""
 
-            label = f"{zh}-{labels[kind]}-{counters[kind]:02d}{quality_suffix}{fraud_suffix}{speed_suffix}"
+            # 严格保持原仓库统一命名: 国家-类型-序号-F<欺诈分>-Q<综合分>
+            label = f"{zh}-{labels[kind]}-{counters[kind]:02d}{fraud_suffix}{quality_suffix}"
             sstp = f"sstp://vpn:vpn@{node['host']}:{node['port']}"
             entries.append(
                 {
@@ -283,15 +281,34 @@ def build_nodes_text(
     ports: list[int] | None = None,
     limit: int = 0,
 ) -> str:
-    """生成纯节点行: 每行 = 入口地址#国家-类别-序号-Q质量-F风险-带宽M$sstp://vpn:vpn@host:port."""
+    """生成纯节点行: 每行 = 入口地址#国家-类别-序号-F欺诈-Q质量$sstp://vpn:vpn@host:port."""
     available = list(data.get("available") or [])
     if limit > 0 and len(available) > limit:
-        # 极速版 (nodes-lite.txt) 优先挑亚太/欧美核心地区高质节点, 避免小众偏远地区占满名额
-        def _lite_key(n: dict[str, Any]) -> tuple[Any, ...]:
-            cc = str(n.get("country_code") or "").upper()
-            tier = 0 if cc in _REGION_PRIORITY else 1
-            return (tier, _REGION_PRIORITY.get(cc, 50) // 5, _node_sort_key(n))
-        available = sorted(available, key=_lite_key)[:limit]
+        # 极速版 (nodes-lite.txt) 按国家轮转取每国最纯净节点, 兼顾精简与多国丰富度
+        by_cc: dict[str, list[dict[str, Any]]] = {}
+        for n in available:
+            cc = str(n.get("country_code") or "?").upper()
+            by_cc.setdefault(cc, []).append(n)
+        for items in by_cc.values():
+            items.sort(key=_node_sort_key)
+        ordered_ccs = sorted(
+            by_cc.keys(),
+            key=lambda c: (_REGION_PRIORITY.get(c, 50), _node_sort_key(by_cc[c][0])),
+        )
+        picked: list[dict[str, Any]] = []
+        r = 0
+        while len(picked) < limit:
+            added = False
+            for cc in ordered_ccs:
+                if r < len(by_cc[cc]):
+                    picked.append(by_cc[cc][r])
+                    added = True
+                    if len(picked) >= limit:
+                        break
+            if not added:
+                break
+            r += 1
+        available = picked
     entries = format_node_entries(available, edge_hosts, ports)
     return "\n".join(item["line"] for item in entries) + "\n"
 
