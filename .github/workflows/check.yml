@@ -44,6 +44,19 @@ jobs:
           EDT_WS_PATH: ${{ secrets.EDT_WS_PATH }}
           CUSTOM_DIRECT_DOMAINS: ${{ vars.CUSTOM_DIRECT_DOMAINS }}
           SITE_URL: ${{ vars.SITE_URL }}
+          LOCAL_CF_IPS: ${{ vars.LOCAL_CF_IPS }}
+          LOCAL_CF_IPS_URL: ${{ secrets.LOCAL_CF_IPS_URL }}
+          RESIDENTIAL_ONLY: ${{ vars.RESIDENTIAL_ONLY }}
+          PREFER_COUNTRIES: ${{ vars.PREFER_COUNTRIES }}
+          STABILITY_WINDOW_HOURS: ${{ vars.STABILITY_WINDOW_HOURS }}
+          IPINFO_TOKEN: ${{ secrets.IPINFO_TOKEN }}
+          IPAPI_IS_KEY: ${{ secrets.IPAPI_IS_KEY }}
+          STATIC_LANDING: ${{ secrets.STATIC_LANDING }}
+          STATIC_LANDING_TYPE: ${{ vars.STATIC_LANDING_TYPE }}
+          STATIC_LANDING_NAME: ${{ vars.STATIC_LANDING_NAME }}
+          STATIC_LANDING_USER: ${{ secrets.STATIC_LANDING_USER }}
+          STATIC_LANDING_PASSWORD: ${{ secrets.STATIC_LANDING_PASSWORD }}
+          STATIC_LANDING_CIPHER: ${{ vars.STATIC_LANDING_CIPHER }}
 
       - name: Configure Pages
         uses: actions/configure-pages@v6
