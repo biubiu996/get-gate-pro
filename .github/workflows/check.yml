@@ -58,6 +58,9 @@ jobs:
           VPNTAIWAN_FETCH_INTERVAL_HOURS: ${{ vars.VPNTAIWAN_FETCH_INTERVAL_HOURS }}
           VPNTAIWAN_COUNTRIES: ${{ vars.VPNTAIWAN_COUNTRIES }}
           EXTRA_BAD_ASNS: ${{ vars.EXTRA_BAD_ASNS }}
+          ENABLE_ASIA_PROXIES: ${{ vars.ENABLE_ASIA_PROXIES }}
+          ASIA_PROXIES_COUNTRIES: ${{ vars.ASIA_PROXIES_COUNTRIES }}
+          ASIA_PROXIES_MAX_PER_COUNTRY: ${{ vars.ASIA_PROXIES_MAX_PER_COUNTRY }}
 
       - name: Configure Pages
         uses: actions/configure-pages@v6
