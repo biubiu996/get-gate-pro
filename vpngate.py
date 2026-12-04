@@ -25,6 +25,7 @@ import purity
 import sources
 import state
 from config import mask_secret
+from sources import vpntaiwan as vpntaiwan_source
 
 
 class FatalError(RuntimeError):
@@ -113,6 +114,17 @@ def main() -> None:
     checker.filter_usable_results(results, node_stats, cfg)
     purity.annotate(results, history, cfg)
 
+    vpntaiwan_state: dict[str, object] | None = None
+    if cfg.enable_vpntaiwan:
+        try:
+            vpntw_nodes, vpntaiwan_state = vpntaiwan_source.collect_and_verify(
+                cfg, session, previous.vpntaiwan_state
+            )
+            if vpntw_nodes:
+                results.extend(vpntw_nodes)
+        except Exception as exc:  # noqa: BLE001
+            logsetup.get("VPNTAIWAN").warning("vpntaiwan 可选来源异常 (已跳过, 不影响主流水线): %s: %s", type(exc).__name__, exc)
+
     success = [item for item in results if item.get("success")]
     failed = [item for item in results if not item.get("success")]
     worker_errors = [item for item in failed if item.get("worker_error")]
@@ -143,6 +155,7 @@ def main() -> None:
         node_stats,
         blacklist_skipped,
         raw_tw_count=raw_tw_count,
+        vpntaiwan_state=vpntaiwan_state,
     )
     if data["stats"]["success"] == 0:
         raise FatalError("精选过滤后剩余 0 个节点 (请检查 RESIDENTIAL_ONLY 或质量门槛) — 不生成空结果, 保留上次产物")

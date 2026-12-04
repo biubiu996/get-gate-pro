@@ -20,6 +20,7 @@ log = get("VPN GATE")
 class PreviousState:
     nodes: list[dict[str, Any]] = field(default_factory=list)
     stats: dict[str, dict[str, Any]] = field(default_factory=dict)
+    vpntaiwan_state: dict[str, Any] = field(default_factory=dict)
 
 
 def node_key(node: dict[str, Any]) -> str:
@@ -353,7 +354,9 @@ def fetch_previous_state(url: str, timeout: float, max_keep: int = 40) -> Previo
 
     raw_stats = data.get("node_stats") if isinstance(data, dict) else None
     stats = {str(k): v for k, v in (raw_stats or {}).items() if isinstance(v, dict)}
+    raw_vpntw = data.get("vpntaiwan_state") if isinstance(data, dict) else None
+    vpntw_state = dict(raw_vpntw) if isinstance(raw_vpntw, dict) else {}
     if dropped:
         log.info("历史节点: 丢弃 %d 个无 F/Q 的旧记录", dropped)
     log.info("历史节点: 从上一轮 data.json 取回 %d 个优质候选, %d 条统计", len(nodes), len(stats))
-    return PreviousState(nodes=nodes, stats=stats)
+    return PreviousState(nodes=nodes, stats=stats, vpntaiwan_state=vpntw_state)

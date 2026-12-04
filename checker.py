@@ -17,7 +17,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from typing import Any, Iterable
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -28,21 +28,43 @@ import state
 
 log = get("CLOUDFLARE WORKER")
 
-# 确认的住宅/接入网 ASN (仅数字, 比较前剥离 AS 前缀)
-RESI_ASNS: frozenset[int] = frozenset({
-    # 台湾 (HiNet/中华电信、SeedNet、远传、台固、台湾大哥大、亚太、凯擘等)
-    3462, 4780, 9674, 9924, 131627, 17421, 17709, 18182, 4782,
-    # 日本 (KDDI、NTT/OCN、Docomo、SoftBank、IIJ、So-net、BIGLOBE、J:COM、Nifty)
-    2516, 4713, 9605, 17676, 17511, 2527, 2518, 17670, 4718,
-    # 韩国 (KT、SK Broadband、LG Uplus/DACOM、SK Telecom、LG Powercomm)
-    4766, 9318, 3786, 9644, 17858,
-    # 北美/欧洲主流家宽补充
-    7922, 701, 7018, 20115, 3320, 12322, 2856,
+# 台湾确认住宅/宽带接入网 ASN (优先识别)
+TW_RESI_ASNS: frozenset[int] = frozenset({
+    3462,    # HiNet / Chunghwa Telecom (Data Communication Business Group)
+    4780,    # SeedNet / Digital United (FarEasTone)
+    9924,    # Taiwan Fixed Network (台固 / 台湾大哥大固网)
+    24158,   # Taiwan Mobile (台湾大哥大)
+    9674,    # FarEasTone (远传电信)
+    9919,    # NCIC / Sparq (新世纪资通)
+    9416,    # Asia Pacific Telecom (亚太电信)
+    38841,   # Kbro (凯擘大宽频)
+    17421,   # TFN / Home+ 中嘉宽频
+    24154,   # Taiwan Broadband Communications (TBC 台湾宽频)
+    18419,   # So-net Taiwan
+    18049,   # Chief / TW Broadband ISP
+    131627,  # TW Broadband / Cable
+    17709,   # TWM / Home Broadband
+    18182,   # So-net / TW ISP
+    4782,    # Digital United / TW ISP
 })
+
+# 确认的住宅/接入网 ASN (仅数字, 比较前剥离 AS 前缀)
+RESI_ASNS: frozenset[int] = frozenset(
+    set(TW_RESI_ASNS)
+    | {
+        # 日本 (KDDI、NTT/OCN、Docomo、SoftBank、IIJ、So-net、BIGLOBE、J:COM、Nifty)
+        2516, 4713, 9605, 17676, 17511, 2527, 2518, 17670, 4718,
+        # 韩国 (KT、SK Broadband、LG Uplus/DACOM、SK Telecom、LG Powercomm)
+        4766, 9318, 3786, 9644, 17858,
+        # 北美/欧洲主流家宽补充
+        7922, 701, 7018, 20115, 3320, 12322, 2856,
+    }
+)
 
 # 明确机房 / 云厂商 / 研究学术网 / 广播网 ASN (直接判 datacenter, 绝不标住宅)
 BAD_ASNS: frozenset[int] = frozenset({
     13335,   # Cloudflare
+    209242,  # Cloudflare London / Spectrum
     9009,    # M247
     6939,    # Hurricane Electric
     1659,    # TANet (台湾学术网)
@@ -59,11 +81,17 @@ BAD_ASNS: frozenset[int] = frozenset({
     20473,   # Choopa / Vultr
     63949,   # Akamai / Linode
     45102,   # Alibaba Cloud
+    37963,   # Alibaba Cloud CN
     132203,  # Tencent Cloud
+    136907,  # Huawei Cloud
     31898,   # Oracle Cloud
+    30088,   # GTHost
     51167,   # Contabo
     60781,   # LeaseWeb
     212238,  # Datacamp
+    21859,   # Zenlayer
+    36352,   # ColoCrossing
+    46606,   # Unified Layer
     174,     # Cogent
     54113,   # Fastly
 })
@@ -320,16 +348,37 @@ def _apply_exit(out: dict[str, Any], payload: dict[str, Any]) -> None:
     )
 
 
+def build_worker_check_url(worker_check_url: str, landing_url: str, host: str, port: int) -> str:
+    """按协议构建 CheckSocks5 Worker 检测 URL.
+
+    - 默认 SSTP: 严格保持原格式 `worker_check_url + quote(host:port)` (兼容 `?sstp=vpn:vpn@` 与 `?sstp=`)
+    - 其他 Worker 可拨协议 (socks5/http/https/turn): 归一化基址 `/check` 并拼接 `?<scheme>=<url-encoded rest>`
+      (匹配 cmliu/CF-Workers-CheckSocks5 `_worker.js` L139-170).
+    """
+    raw_link = (landing_url or "").strip()
+    if "://" in raw_link:
+        scheme, _, rest = raw_link.partition("://")
+        scheme_l = scheme.lower()
+        if scheme_l in ("socks5", "http", "https", "turn"):
+            parts = urlsplit(worker_check_url)
+            base = urlunsplit((parts.scheme, parts.netloc, parts.path or "/check", "", ""))
+            return f"{base}?{scheme_l}={quote(rest, safe='')}"
+    return worker_check_url + quote(f"{host}:{port}", safe="")
+
+
 def check_one(node: dict[str, Any], session: requests.Session, cfg: Config) -> dict[str, Any]:
-    """调用 Worker 多样本全链检测单个节点.
+    """调用 Worker 多样本全链检测单个节点 (支持 SSTP 及 socks5/http/https/turn).
 
     要求连续满足 CHECK_SAMPLES 采样 (允许有限重试), 记录中位延迟与抖动,
     单次碰巧通过但二次抽风超时的节点会被准确识别.
     """
-    url = cfg.worker_check_url + quote(f"{node['host']}:{node['port']}", safe="")
+    proto = str(node.get("protocol") or "sstp").strip().lower() or "sstp"
+    landing_url = str(node.get("link") or "").strip() or f"sstp://vpn:vpn@{node['host']}:{node['port']}"
+    url = build_worker_check_url(cfg.worker_check_url, landing_url, str(node["host"]), int(node["port"]))
     out: dict[str, Any] = dict(node)
     out.update(RESULT_DEFAULTS)
-    out["link"] = f"sstp://vpn:vpn@{node['host']}:{node['port']}"
+    out["protocol"] = proto
+    out["link"] = landing_url
     out["checked_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
     samples: list[float] = []

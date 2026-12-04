@@ -79,9 +79,10 @@ def _node_sort_key(node: dict[str, Any]) -> tuple[Any, ...]:
     1. 欺诈分 F 越低越前 (优先多源合计 purity.fraud, 回退 purity.scamalytics; 无分排最后)
     2. 综合分 Q 越高越前 (Q10 > Q9 > ...)
     3. 解锁能力越强越前 (住宅 > 未知 > 机房)
-    4. 历史稳定性 (24-72h 长期在线率 & 低延迟波动) 越高越前 ("一直在线" 优于 "这次碰巧最快"!)
-    5. 实测延迟越低越前
-    6. 同档细分 quality_100 降序 -> 带宽降序
+    4. 来源信任优先级: 同等条件下 SSTP 节点优先于公开订阅 (vpntaiwan 只补空缺, 不抢默认首位)
+    5. 历史稳定性 (24-72h 长期在线率 & 低延迟波动) 越高越前 ("一直在线" 优于 "这次碰巧最快"!)
+    6. 实测延迟越低越前
+    7. 同档细分 quality_100 降序 -> 带宽降序
     """
     fraud = purity.effective_fraud(node)
     has_fraud = isinstance(fraud, (int, float))
@@ -90,6 +91,7 @@ def _node_sort_key(node: dict[str, Any]) -> tuple[Any, ...]:
     q100 = node.get("quality_100")
     stab = node.get("stability_score")
     stab_rank = int(round(float(stab))) if isinstance(stab, (int, float)) else 60
+    is_public_sub = 1 if node.get("public_subscription") else 0
     lat = node.get("worker_latency_ms")
     if lat is None:
         lat = node.get("latency_ms")
@@ -99,6 +101,7 @@ def _node_sort_key(node: dict[str, Any]) -> tuple[Any, ...]:
         0 if has_q else 1,
         -(int(round(float(quality))) if has_q else -1),
         _TYPE_RANK.get(node.get("residential") or "unknown", 2),
+        is_public_sub,
         -stab_rank,
         lat is None,
         int(lat) if isinstance(lat, (int, float)) else 99999,
@@ -193,6 +196,7 @@ def build_outputs(
     node_stats: dict[str, Any] | None = None,
     blacklist_skipped: int = 0,
     raw_tw_count: int | None = None,
+    vpntaiwan_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """汇总检测结果, 按质量精简后生成 data.json 内容."""
     results_list = list(results)
@@ -272,7 +276,7 @@ def build_outputs(
         group["nodes"].sort(key=_node_sort_key)
         by_country[name] = group
 
-    return {
+    payload: dict[str, Any] = {
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
         "source": source,
         "stats": stats,
@@ -280,6 +284,9 @@ def build_outputs(
         "available": curated,
         "node_stats": node_stats or {},
     }
+    if vpntaiwan_state:
+        payload["vpntaiwan_state"] = vpntaiwan_state
+    return payload
 
 
 def _pick_entry(edge_hosts: list[str], ports: list[int], index: int) -> str:
@@ -322,11 +329,11 @@ def format_node_entries(
     for code in ordered_codes:
         zh = COUNTRY_ZH.get(code) or (code if code != "?" else "未知")
         counters = {kind: 0 for kind, _ in NETWORK_BUCKETS}
+        vpntw_counter = 0
         for node in sorted(grouped[code], key=_node_sort_key):
             kind = node.get("residential") or "unknown"
             if kind not in labels:
                 kind = "unknown"
-            counters[kind] += 1
             entry = _pick_entry(edge_hosts, ports, idx)
             idx += 1
 
@@ -335,20 +342,36 @@ def format_node_entries(
             quality = node.get("quality")
             quality_suffix = f"-Q{int(round(float(quality)))}" if isinstance(quality, (int, float)) else ""
 
-            # 严格保持原仓库统一命名: 国家-类型-序号-F<欺诈分>-Q<综合分>
-            label = f"{zh}-{labels[kind]}-{counters[kind]:02d}{fraud_suffix}{quality_suffix}"
-            sstp = f"sstp://vpn:vpn@{node['host']}:{node['port']}"
+            if node.get("source") == "vpntaiwan" or node.get("public_subscription"):
+                vpntw_counter += 1
+                label = f"{code}-RESI-vpntaiwan-{vpntw_counter:02d}{fraud_suffix}{quality_suffix}"
+                landing_url = str(node.get("link") or "").strip() or f"sstp://vpn:vpn@{node['host']}:{node['port']}"
+            else:
+                counters[kind] += 1
+                # 严格保持原仓库统一命名: 国家-类型-序号-F<欺诈分>-Q<综合分>
+                label = f"{zh}-{labels[kind]}-{counters[kind]:02d}{fraud_suffix}{quality_suffix}"
+                landing_url = f"sstp://vpn:vpn@{node['host']}:{node['port']}"
+
             entries.append(
                 {
                     "entry": entry,
                     "label": label,
-                    "sstp": sstp,
-                    "line": f"{entry}#{label}${sstp}",
+                    "sstp": landing_url,
+                    "landing_url": landing_url,
+                    "line": f"{entry}#{label}${landing_url}",
                     "country_code": code,
                     "country_zh": zh,
+                    "public_subscription": bool(node.get("public_subscription")),
                     "node": node,
                 }
             )
+
+    # 安全策略: 公开订阅节点 (vpntaiwan) 绝不排在默认首位 (当存在 SSTP 节点时置于受信任 SSTP 之后)
+    if entries and entries[0].get("public_subscription"):
+        trusted = [e for e in entries if not e.get("public_subscription")]
+        public_sub = [e for e in entries if e.get("public_subscription")]
+        if trusted:
+            entries = trusted + public_sub
     return entries
 
 
@@ -408,15 +431,48 @@ def output_dir(cfg: Config) -> str:
     return os.path.join(cfg.public_dir, cfg.secret_key) if cfg.secret_key else cfg.public_dir
 
 
+def _strip_public_sub_credentials(data: dict[str, Any], has_secret_key: bool) -> dict[str, Any]:
+    """安全防线: 未设置 SECRET_KEY 时, 绝不将带账号密码的公开订阅落地写入公开根路径产物."""
+    if has_secret_key:
+        return data
+    has_cred_pub = any(
+        n.get("public_subscription") and "@" in str(n.get("link") or "")
+        for n in (data.get("available") or [])
+    )
+    if not has_cred_pub:
+        return data
+    log.warning("未设置 SECRET_KEY, 已从公开根路径输出中过滤带账号密码的公开订阅节点 (设置 SECRET_KEY 后自动输出)")
+    filtered_avail = [
+        n
+        for n in (data.get("available") or [])
+        if not (n.get("public_subscription") and "@" in str(n.get("link") or ""))
+    ]
+    cleaned = dict(data)
+    cleaned["available"] = filtered_avail
+    if isinstance(data.get("countries"), dict):
+        cleaned_countries = {}
+        for cname, group in data["countries"].items():
+            nodes = [
+                n
+                for n in (group.get("nodes") or [])
+                if not (n.get("public_subscription") and "@" in str(n.get("link") or ""))
+            ]
+            if nodes:
+                cleaned_countries[cname] = {**group, "nodes": nodes, "count": len(nodes)}
+        cleaned["countries"] = cleaned_countries
+    return cleaned
+
+
 def write_outputs(cfg: Config, data: dict[str, Any], edge_hosts: list[str]) -> list[str]:
     """写出全部产物 (data.json / index.html / nodes.txt / nodes-lite.txt / 可选 clash.yaml)."""
+    safe_data = _strip_public_sub_credentials(data, bool(cfg.secret_key))
     out_dir = output_dir(cfg)
     os.makedirs(out_dir, exist_ok=True)
     written: list[str] = []
 
     data_path = os.path.join(out_dir, "data.json")
     with open(data_path, "w", encoding="utf-8") as handle:
-        json.dump(data, handle, ensure_ascii=False, indent=1)
+        json.dump(safe_data, handle, ensure_ascii=False, indent=1)
     written.append(data_path)
 
     html_path = os.path.join(out_dir, "index.html")
@@ -426,14 +482,14 @@ def write_outputs(cfg: Config, data: dict[str, Any], edge_hosts: list[str]) -> l
 
     nodes_path = os.path.join(out_dir, "nodes.txt")
     with open(nodes_path, "w", encoding="utf-8") as handle:
-        handle.write(build_nodes_text(data, edge_hosts, cfg.edge_ports, prefer_countries=cfg.prefer_countries))
+        handle.write(build_nodes_text(safe_data, edge_hosts, cfg.edge_ports, prefer_countries=cfg.prefer_countries))
     written.append(nodes_path)
 
     lite_path = os.path.join(out_dir, "nodes-lite.txt")
     with open(lite_path, "w", encoding="utf-8") as handle:
         handle.write(
             build_nodes_text(
-                data, edge_hosts, cfg.edge_ports, limit=cfg.lite_total_nodes, prefer_countries=cfg.prefer_countries
+                safe_data, edge_hosts, cfg.edge_ports, limit=cfg.lite_total_nodes, prefer_countries=cfg.prefer_countries
             )
         )
     written.append(lite_path)
@@ -441,7 +497,7 @@ def write_outputs(cfg: Config, data: dict[str, Any], edge_hosts: list[str]) -> l
     # 若配置了 EDT_DOMAIN + EDT_UUID (通过 Actions Secrets), 直接生成轻量原生 Mihomo/Clash 订阅!
     if cfg.edt_domain and cfg.edt_uuid:
         entries = format_node_entries(
-            list(data.get("available") or []), edge_hosts, cfg.edge_ports, prefer_countries=cfg.prefer_countries
+            list(safe_data.get("available") or []), edge_hosts, cfg.edge_ports, prefer_countries=cfg.prefer_countries
         )
         clash_path = os.path.join(out_dir, "clash.yaml")
         with open(clash_path, "w", encoding="utf-8") as handle:

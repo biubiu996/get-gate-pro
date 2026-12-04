@@ -185,7 +185,8 @@ def build_clash_config(entries: list[dict[str, Any]], cfg: Config) -> dict[str, 
     for item in entries:
         server, port = _split_entry(item["entry"])
         label = item["label"]
-        sstp_encoded = quote(item["sstp"], safe="")
+        landing_url = item.get("landing_url") or item["sstp"]
+        sstp_encoded = quote(landing_url, safe="")
         sep = "&" if "?" in base_path else "?"
         ws_path = f"{base_path}{sep}proxyip={sstp_encoded}" if "proxyip=" not in base_path else base_path
         proxies.append(
@@ -243,9 +244,14 @@ def build_clash_config(entries: list[dict[str, Any]], cfg: Config) -> dict[str, 
             )
             region_group_names.append(gname)
 
-    asia_ai_members = [n for c in ("TW", "JP", "SG", "KR") for n in by_region.get(c, [])]
-    auto_members = (asia_ai_members or ai_names or all_names)[:15]
-    dns_members = (asia_ai_members or ai_names or all_names)[:6]
+    trusted_names = [item["label"] for item in entries if not item.get("public_subscription")]
+    trusted_set = set(trusted_names)
+    asia_ai_members = [n for c in ("TW", "JP", "SG", "KR") for n in by_region.get(c, []) if n in trusted_set]
+    if not asia_ai_members:
+        asia_ai_members = [n for c in ("TW", "JP", "SG", "KR") for n in by_region.get(c, [])]
+    trusted_ai = [n for n in ai_names if n in trusted_set]
+    auto_members = (asia_ai_members or trusted_ai or ai_names or all_names)[:15]
+    dns_members = (asia_ai_members or trusted_ai or ai_names or all_names)[:6]
     ai_region_names = [g for g in ("🇺🇸 美国/北美", "🇯🇵 日本优选", "🇰🇷 韩国优选", "🇸🇬 新加坡/台湾", "🇪🇺 欧洲优选", "🌏 东南亚/澳新") if g in region_group_names]
 
     # 可选: 固定落地链式代理 (本机 -> 🌉 住宅中转 [优先日韩台住宅] -> 🔗 固定落地)

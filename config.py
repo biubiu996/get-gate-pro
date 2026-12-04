@@ -109,6 +109,17 @@ class Config:
     static_landing_password: str = field(default="", repr=False)
     static_landing_cipher: str = "aes-256-gcm"
 
+    # 可选: vpntaiwan 免费公开订阅 (默认关闭 ENABLE_VPNTAIWAN=0, 只收 Worker 可直拨的台湾/日韩家宽落地)
+    enable_vpntaiwan: bool = False
+    vpntaiwan_readme_url: str = "https://raw.githubusercontent.com/vpntaiwan/vpntaiwan.github.io/main/README.md"
+    vpntaiwan_base_url: str = "https://vpntaiwan.github.io"
+    vpntaiwan_fetch_interval_hours: float = 6.0
+    vpntaiwan_timeout: float = 15.0
+    vpntaiwan_max_bytes: int = 2 * 1024 * 1024
+    vpntaiwan_max_fails: int = 3
+    vpntaiwan_countries: list[str] = field(default_factory=lambda: ["TW", "JP", "KR"])
+    extra_bad_asns: frozenset[int] = field(default_factory=frozenset)
+
     secret_key: str = field(default="", repr=False)
     site_url: str = DEFAULT_SITE_URL
     nodes_url: str = ""
@@ -237,6 +248,15 @@ def load_config(env: Mapping[str, str] | None = None, repo_dir: str | None = Non
     else:
         prefer_countries = [c.upper() for c in split_list(prefer_raw)]
 
+    vpntw_cc_raw = _env_value(env, "VPNTAIWAN_COUNTRIES")
+    vpntaiwan_countries = [c.upper() for c in split_list(vpntw_cc_raw)] if vpntw_cc_raw else ["TW", "JP", "KR"]
+
+    extra_bad_asns_set: set[int] = set()
+    for token in split_list(_env_value(env, "EXTRA_BAD_ASNS")):
+        cleaned = token.upper().lstrip("AS")
+        if cleaned.isdigit() and int(cleaned) > 0:
+            extra_bad_asns_set.add(int(cleaned))
+
     return Config(
         repo_dir=repo_dir,
         public_dir=_env_value(env, "PUBLIC_DIR") or os.path.join(repo_dir, "public"),
@@ -307,6 +327,19 @@ def load_config(env: Mapping[str, str] | None = None, repo_dir: str | None = Non
         static_landing_user=_env_value(env, "STATIC_LANDING_USER"),
         static_landing_password=_env_value(env, "STATIC_LANDING_PASSWORD"),
         static_landing_cipher=_env_value(env, "STATIC_LANDING_CIPHER", "aes-256-gcm") or "aes-256-gcm",
+        enable_vpntaiwan=_parse_bool(_env_value(env, "ENABLE_VPNTAIWAN", "0"), False),
+        vpntaiwan_readme_url=_env_value(
+            env,
+            "VPNTAIWAN_README_URL",
+            "https://raw.githubusercontent.com/vpntaiwan/vpntaiwan.github.io/main/README.md",
+        ),
+        vpntaiwan_base_url=_env_value(env, "VPNTAIWAN_BASE_URL", "https://vpntaiwan.github.io").rstrip("/"),
+        vpntaiwan_fetch_interval_hours=max(0.0, min(48.0, float(_env_value(env, "VPNTAIWAN_FETCH_INTERVAL_HOURS", "6")))),
+        vpntaiwan_timeout=max(3.0, float(_env_value(env, "VPNTAIWAN_TIMEOUT", "15"))),
+        vpntaiwan_max_bytes=max(65536, int(_env_value(env, "VPNTAIWAN_MAX_BYTES", str(2 * 1024 * 1024)))),
+        vpntaiwan_max_fails=max(1, int(_env_value(env, "VPNTAIWAN_MAX_FAILS", "3"))),
+        vpntaiwan_countries=vpntaiwan_countries,
+        extra_bad_asns=frozenset(extra_bad_asns_set),
         secret_key=secret_key,
         site_url=site_url,
         nodes_url=nodes_url,

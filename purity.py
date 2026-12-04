@@ -82,6 +82,7 @@ def _parse_ip_api_payload(payload: Any) -> dict[str, Any] | None:
     as_raw = str(payload.get("as") or "")
     return {
         "asn": checker.parse_asn(as_raw),
+        "country_code": str(payload.get("countryCode") or "").strip().upper(),
         "org": str(payload.get("org") or "").strip(),
         "isp": str(payload.get("isp") or "").strip(),
         "asname": str(payload.get("asname") or "").strip(),
@@ -226,6 +227,7 @@ def query_ipinfo(
         privacy = data.get("privacy") if isinstance(data.get("privacy"), dict) else {}
         return {
             "asn": asn_num,
+            "country_code": str(data.get("country") or "").strip().upper(),
             "org": org_clean or org_raw,
             "hosting": bool(privacy.get("hosting")),
             "proxy": bool(privacy.get("proxy")),

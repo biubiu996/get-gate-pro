@@ -37,6 +37,7 @@
   .b-res { background: rgba(180,140,255,.15); color: var(--res); }
   .b-dc { background: rgba(255,184,77,.15); color: var(--dc); }
   .b-unk { background: rgba(138,155,181,.15); color: var(--unk); }
+  .b-pub { background: rgba(255,110,110,.15); color: #ff8c8c; margin-left: 4px; }
   .lat { color: var(--ok); }
   code { background: var(--panel2); padding: 2px 6px; border-radius: 5px; font-size: 12px; cursor: pointer; }
   code:hover { outline: 1px solid var(--accent); }
@@ -94,16 +95,19 @@ function rowHtml(n) {
   if (n.residential === "residential") badge = '<span class="badge b-res">住宅</span>';
   else if (n.residential === "datacenter") badge = '<span class="badge b-dc">机房</span>';
   else badge = '<span class="badge b-unk">未知</span>';
+  if (n.public_subscription) badge += '<span class="badge b-pub" title="来自公开免费订阅，可能存在记录风险，请勿用于敏感账号">公开订阅</span>';
   const exit = n.exit ? ((n.exit.ip || "?") + " · " + (n.exit.org || n.exit.country || "")) : "-";
   const latStr = n.latency_ms != null ? (n.latency_ms + ' ms' + (n.jitter_ms != null ? ' (±' + n.jitter_ms + ')' : '')) : '-';
   const spdStr = n.speed_mbps ? Math.round(n.speed_mbps) + ' M' : '-';
+  const fraudVal = n.purity ? (n.purity.fraud != null ? n.purity.fraud : n.purity.scamalytics) : null;
   const qStr = n.quality != null ? 'Q' + Math.round(Number(n.quality)) + (n.quality_100 != null ? ' (' + n.quality_100 + ')' : '') : '-';
+  const linkAttr = n.link ? ' data-link="' + String(n.link).replace(/"/g, '&quot;') + '"' : '';
   return '<tr>' +
-    '<td><code title="点击复制 sstp 链接">' + n.host + ':' + n.port + '</code></td>' +
+    '<td><code' + linkAttr + ' title="点击复制落地链接">' + n.host + ':' + n.port + '</code></td>' +
     '<td class="lat">' + spdStr + '</td>' +
     '<td class="lat">' + latStr + '</td>' +
     '<td class="hide-m">' + (n.sessions != null ? n.sessions : '-') + '</td>' +
-    '<td class="lat">' + (n.purity && n.purity.scamalytics != null ? 'F' + Math.round(Number(n.purity.scamalytics)) : '-') + '</td>' +
+    '<td class="lat">' + (fraudVal != null ? 'F' + Math.round(Number(fraudVal)) : '-') + '</td>' +
     '<td class="lat">' + qStr + '</td>' +
     '<td class="hide-m" style="color:var(--muted)">' + exit + '</td>' +
     '<td>' + badge + '</td>' +
@@ -154,6 +158,8 @@ document.querySelectorAll(".pill").forEach(function (p) { p.addEventListener("cl
 document.addEventListener("click", function (e) {
   const code = e.target.closest("code");
   if (!code) return;
+  const directLink = code.getAttribute("data-link");
+  if (directLink) { copyLink(directLink); return; }
   const m = code.textContent.match(/(.+):(\d+)$/);
   if (m) copyLink("sstp://vpn:vpn@" + m[1] + ":" + m[2]);
 });

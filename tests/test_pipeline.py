@@ -15,6 +15,7 @@ import edge
 import output
 import purity
 import sources
+from sources import vpntaiwan
 import state
 
 
@@ -663,3 +664,276 @@ def test_rolling_72h_stability_beats_one_off_fast_node():
 
     ordered = sorted([flap_node, flash_node, vet_node], key=output._node_sort_key)
     assert [n["host"] for n in ordered] == ["veteran.opengw.net", "flash.opengw.net", "flappy.opengw.net"]
+
+
+def test_vpntaiwan_protocol_filter_dedupe_and_landing_url():
+    readme = """# VPN台湾 更新时间 2026-12-01 10:48:10
+- https://vpntaiwan.github.io/uploads/2026/12/0-20261201.yaml
+- https://vpntaiwan.github.io/uploads/2026/12/1-20261201.yaml
+"""
+    urls, ymd = vpntaiwan.parse_readme_yaml_urls(readme)
+    assert ymd == "20261201"
+    assert urls == [
+        "https://vpntaiwan.github.io/uploads/2026/12/0-20261201.yaml",
+        "https://vpntaiwan.github.io/uploads/2026/12/1-20261201.yaml",
+    ]
+
+    sample_yaml = """
+proxies:
+  - { name: "🇹🇼TW HiNet Socks5", type: socks5, server: "home.ddns.example", port: 1080, username: "u1", password: "p1" }
+  - { name: "🇹🇼TW HiNet Socks5 dup", type: socks5, server: "HOME.DDNS.EXAMPLE", port: 1080, username: "u1", password: "p1" }
+  - { name: "TW HTTP", type: http, server: "proxy.tw.example", port: 8080 }
+  - { name: "TW HTTPS", type: http, server: "tls.tw.example", port: 443, tls: true, username: "u2", password: "p2" }
+  - { name: "TW bad half auth", type: socks5, server: "badauth.example", port: 1080, username: "onlyuser" }
+  - { name: "🇹🇼TW HiNet AnyTLS", type: anytls, server: "a54ge.example.xin", port: 443, password: "abc" }
+  - { name: "🇹🇼TW VLESS", type: vless, server: "34.80.248.240", port: 443, uuid: "11111111-1111-1111-1111-111111111111" }
+  - { name: "TW SS", type: ss, server: "202.50.253.63", port: 19999, password: "xyz" }
+  - { name: "TW VMess", type: vmess, server: "vm.example", port: 443, uuid: "22222222-2222-2222-2222-222222222222" }
+  - { name: "TW Trojan", type: trojan, server: "tr.example", port: 443, password: "pw" }
+  - { name: "TW Hy2", type: hysteria2, server: "hy2.example", port: 443, password: "pw" }
+"""
+    raw = vpntaiwan.parse_clash_proxies(sample_yaml)
+    dialable, skipped, counts = vpntaiwan.dedupe_and_partition_proxies(raw)
+    assert counts["raw_total"] == 11
+    assert counts["deduped_total"] == 10
+    assert counts["dialable"] == 3
+    assert counts["skipped_unsupported"] == 6
+    assert counts["skipped_invalid_auth"] == 1
+    assert [d["link"] for d in dialable] == [
+        "socks5://u1:p1@home.ddns.example:1080",
+        "http://proxy.tw.example:8080",
+        "https://u2:p2@tls.tw.example:443",
+    ]
+    assert {s["protocol"] for s in skipped} == {"anytls", "vless", "ss", "vmess", "trojan", "hysteria2"}
+
+    # CheckSocks5 Worker URL 构建: socks5/http 映射为 ?socks5= / ?http=, SSTP 保持原样
+    assert (
+        checker.build_worker_check_url(
+            "https://w.example/check?sstp=vpn:vpn@",
+            "socks5://u1:p1@home.ddns.example:1080",
+            "home.ddns.example",
+            1080,
+        )
+        == "https://w.example/check?socks5=u1%3Ap1%40home.ddns.example%3A1080"
+    )
+    assert (
+        checker.build_worker_check_url(
+            "https://w.example/check?sstp=vpn:vpn@",
+            "http://proxy.tw.example:8080",
+            "proxy.tw.example",
+            8080,
+        )
+        == "https://w.example/check?http=proxy.tw.example%3A8080"
+    )
+    assert (
+        checker.build_worker_check_url(
+            "https://w.example/check?sstp=vpn:vpn@",
+            "sstp://vpn:vpn@vpn1.opengw.net:443",
+            "vpn1.opengw.net",
+            443,
+        )
+        == "https://w.example/check?sstp=vpn:vpn@vpn1.opengw.net%3A443"
+    )
+
+
+def test_vpntaiwan_asn_whitelist_blocks_cloud_and_tracks_skipped_tw(monkeypatch):
+    cfg = config.load_config(
+        env={
+            "CHECK_WORKER": "https://w.example/check?sstp=",
+            "ENABLE_VPNTAIWAN": "1",
+            "EXTRA_BAD_ASNS": "99999",
+        }
+    )
+    # 严格白名单: 仅 RESI_ASNS 通过; 云厂商 (Google/Alibaba/GTHost/CF) 与非白名单 ASN 全部拒绝
+    assert vpntaiwan.is_residential_whitelist_asn(3462) is True
+    assert vpntaiwan.is_residential_whitelist_asn(24158) is True
+    assert vpntaiwan.is_residential_whitelist_asn(396982) is False  # Google Cloud
+    assert vpntaiwan.is_residential_whitelist_asn(15169) is False   # Google
+    assert vpntaiwan.is_residential_whitelist_asn(45102) is False   # Alibaba
+    assert vpntaiwan.is_residential_whitelist_asn(30088) is False   # GTHost
+    assert vpntaiwan.is_residential_whitelist_asn(13335) is False   # Cloudflare
+    assert vpntaiwan.is_residential_whitelist_asn(64512) is False   # 非白名单绝不放行
+    assert vpntaiwan.is_residential_whitelist_asn(99999, cfg.extra_bad_asns) is False
+
+    dialable = [
+        {"node_id": "n1", "protocol": "socks5", "host": "hinet.tw.example", "port": 1080, "link": "socks5://hinet.tw.example:1080", "labeled_tw": True},
+        {"node_id": "n2", "protocol": "http", "host": "gcp.tw.example", "port": 8080, "link": "http://gcp.tw.example:8080", "labeled_tw": True},
+        {"node_id": "n3", "protocol": "http", "host": "ali.tw.example", "port": 8080, "link": "http://ali.tw.example:8080", "labeled_tw": True},
+        {"node_id": "n4", "protocol": "http", "host": "gthost.tw.example", "port": 8080, "link": "http://gthost.tw.example:8080", "labeled_tw": True},
+        {"node_id": "n5", "protocol": "http", "host": "unknown-isp.tw.example", "port": 8080, "link": "http://unknown-isp.tw.example:8080", "labeled_tw": True},
+    ]
+    skipped = [
+        {"node_id": "s1", "protocol": "anytls", "host": "anytls-hinet.example", "port": 443, "labeled_tw": True},
+        {"node_id": "s2", "protocol": "vless", "host": "cf.tw.example", "port": 443, "labeled_tw": True},
+    ]
+
+    doh_map = {
+        "hinet.tw.example": ["114.32.10.1"],
+        "gcp.tw.example": ["34.80.248.240"],
+        "ali.tw.example": ["47.52.1.1"],
+        "gthost.tw.example": ["198.51.100.2"],
+        "unknown-isp.tw.example": ["203.0.113.50"],
+        "anytls-hinet.example": ["114.32.10.2"],
+        "cf.tw.example": ["172.66.0.118"],
+    }
+    ip_meta = {
+        "114.32.10.1": {"asn": 3462, "org": "Data Communication Business Group", "country_code": "TW", "hosting": False},
+        "34.80.248.240": {"asn": 396982, "org": "Google LLC", "country_code": "TW", "hosting": True},
+        "47.52.1.1": {"asn": 45102, "org": "Alibaba US Technology", "country_code": "TW", "hosting": True},
+        "198.51.100.2": {"asn": 30088, "org": "GTHost", "country_code": "TW", "hosting": True},
+        "203.0.113.50": {"asn": 64512, "org": "Mystery Small ISP", "country_code": "TW", "hosting": False},
+        "114.32.10.2": {"asn": 3462, "org": "Data Communication Business Group", "country_code": "TW", "hosting": False},
+        "172.66.0.118": {"asn": 13335, "org": "Cloudflare", "country_code": "TW", "hosting": True},
+    }
+    monkeypatch.setattr(
+        checker,
+        "lookup_rdns",
+        lambda ip, timeout=1.5: "114-32-10-1.dynamic-ip.hinet.net" if ip.startswith("114.32.") else None,
+    )
+
+    cands, tw_skipped = vpntaiwan.prefilter_by_asn_whitelist(
+        dialable,
+        skipped,
+        cfg,
+        checker.make_session(4),
+        doh_cache=doh_map,
+        ip_cache=ip_meta,
+    )
+    assert [c["host"] for c in cands] == ["hinet.tw.example"]
+    assert cands[0]["hinet_ptr"] is True
+    # 跳过的台湾 HiNet AnyTLS 节点被单独记录为未来评估备选, Cloudflare 则被过滤
+    assert [s["host"] for s in tw_skipped] == ["anytls-hinet.example"]
+    assert tw_skipped[0]["protocol"] == "anytls"
+    assert tw_skipped[0]["hinet_ptr"] is True
+
+
+def test_vpntaiwan_line_format_ordering_history_and_secret_key_guard(monkeypatch):
+    # 1. ENABLE_VPNTAIWAN=0 默认关闭
+    cfg_off = config.load_config(env={"CHECK_WORKER": "https://w.example/check?sstp="})
+    assert cfg_off.enable_vpntaiwan is False
+    nodes_off, _ = vpntaiwan.collect_and_verify(cfg_off, checker.make_session(2))
+    assert nodes_off == []
+
+    # 2. 格式化行: 入口#TW-RESI-vpntaiwan-01-F<f>-Q<q>$<原域名落地URL>; SSTP 优先, 公开订阅不排默认首位
+    sstp_jp = {
+        "host": "jp01.opengw.net", "port": 443, "country": "Japan", "country_code": "JP",
+        "residential": "residential", "purity": {"fraud": 5, "purity": 95}, "quality": 10,
+        "worker_latency_ms": 2800,
+    }
+    vpntw_tw = {
+        "host": "tw-home.ddns.example", "port": 1080, "protocol": "socks5",
+        "link": "socks5://demo:secret@tw-home.ddns.example:1080",
+        "country": "Taiwan", "country_code": "TW", "residential": "residential",
+        "purity": {"fraud": 5, "purity": 95}, "quality": 10, "worker_latency_ms": 2200,
+        "source": "vpntaiwan", "source_type": "public_subscription", "public_subscription": True,
+    }
+    # 同等 F/Q/住宅下 SSTP 严格排在公开订阅前面
+    assert output._node_sort_key(sstp_jp) < output._node_sort_key(vpntw_tw)
+
+    entries = output.format_node_entries(
+        [vpntw_tw, sstp_jp],
+        ["172.64.229.7:443"],
+        prefer_countries=["TW", "JP", "KR"],
+    )
+    # 即使 TW 偏好靠前, 公开订阅节点绝不排在默认首位 (首位必须是受信任 SSTP)
+    assert entries[0]["public_subscription"] is False
+    assert entries[0]["label"] == "日本-住宅-01-F5-Q10"
+    assert entries[1]["public_subscription"] is True
+    assert entries[1]["label"] == "TW-RESI-vpntaiwan-01-F5-Q10"
+    assert entries[1]["line"] == "172.64.229.7:443#TW-RESI-vpntaiwan-01-F5-Q10$socks5://demo:secret@tw-home.ddns.example:1080"
+
+    # 3. 安全保护: 未设 SECRET_KEY 时不把带账号密码的公开订阅节点写入公开根路径; 设了 SECRET_KEY 才写入加密路径下
+    with tempfile.TemporaryDirectory() as tmp_no_key, tempfile.TemporaryDirectory() as tmp_with_key:
+        cfg_no_key = config.load_config(env={"CHECK_WORKER": "https://w.example/check?sstp=", "PUBLIC_DIR": tmp_no_key})
+        data_obj = output.build_outputs([sstp_jp | {"success": True}, vpntw_tw | {"success": True}], 2, 1, "test", cfg_no_key)
+        output.write_outputs(cfg_no_key, data_obj, ["172.64.229.7:443"])
+        pub_txt = open(os.path.join(tmp_no_key, "nodes.txt")).read()
+        assert "demo:secret@" not in pub_txt
+        assert "日本-住宅-01-F5-Q10" in pub_txt
+
+        sk = "AbCdEfGhIjKlMnOpQrStUvWx"
+        cfg_with_key = config.load_config(env={"CHECK_WORKER": "https://w.example/check?sstp=", "PUBLIC_DIR": tmp_with_key, "SECRET_KEY": sk})
+        output.write_outputs(cfg_with_key, data_obj, ["172.64.229.7:443"])
+        priv_txt = open(os.path.join(tmp_with_key, sk, "nodes.txt")).read()
+        assert "TW-RESI-vpntaiwan-01-F5-Q10$socks5://demo:secret@tw-home.ddns.example:1080" in priv_txt
+
+    # 4. 出口 ASN 二次验证 (入口 HiNet 但出口 Alibaba -> 丢弃) + 6h 缓存复用 + 连续失败 N 次下线
+    cfg_on = config.load_config(
+        env={
+            "CHECK_WORKER": "https://w.example/check?sstp=",
+            "ENABLE_VPNTAIWAN": "1",
+            "VPNTAIWAN_FETCH_INTERVAL_HOURS": "6",
+            "VPNTAIWAN_MAX_FAILS": "2",
+            "SECRET_KEY": "AbCdEfGhIjKlMnOpQrStUvWx",
+        }
+    )
+    cached_prev = {
+        "last_fetch_ts": 1_750_000_000,
+        "feed_date": "20261201",
+        "candidates": [
+            {
+                "node_id": "vpntw:good", "protocol": "socks5", "host": "ok.tw.example", "port": 1080,
+                "link": "socks5://ok.tw.example:1080", "entry_ip": "114.32.10.1", "entry_asn": 3462,
+                "country_code": "TW", "country": "Taiwan", "hinet_ptr": True,
+            },
+            {
+                "node_id": "vpntw:spoof", "protocol": "http", "host": "spoof.tw.example", "port": 8080,
+                "link": "http://spoof.tw.example:8080", "entry_ip": "114.32.10.3", "entry_asn": 3462,
+                "country_code": "TW", "country": "Taiwan",
+            },
+        ],
+        "history": {"vpntw:spoof": {"seen": 1, "ok": 0, "fail_streak": 1, "last": 1_750_000_000}},
+    }
+
+    def _boom_discover(*args, **kwargs):
+        raise AssertionError("Should reuse 6h cache instead of refetching README")
+
+    monkeypatch.setattr(vpntaiwan, "discover_yaml_urls", _boom_discover)
+
+    def _fake_check_all(cands, sess, cfg_arg):
+        out = []
+        for c in cands:
+            r = dict(c)
+            if c["node_id"] == "vpntw:good":
+                r.update({
+                    "success": True, "status": "success", "worker_latency_ms": 2100, "latency_ms": 2100, "jitter_ms": 50,
+                    "residential": "residential",
+                    "exit": {"ip": "114.32.10.9", "asn": 3462, "org": "Data Communication Business Group", "country_code": "TW"},
+                })
+            else:
+                # 入口 HiNet 但出口冒充成阿里云 45102 -> 必须被丢弃且 fail_streak += 1 达到下线阈值 2
+                r.update({
+                    "success": True, "status": "success", "worker_latency_ms": 1200, "latency_ms": 1200, "jitter_ms": 30,
+                    "residential": "datacenter",
+                    "exit": {"ip": "47.52.1.9", "asn": 45102, "org": "Alibaba", "country_code": "TW"},
+                })
+            out.append(r)
+        return out
+
+    monkeypatch.setattr(checker, "check_all", _fake_check_all)
+    monkeypatch.setattr(
+        purity,
+        "annotate",
+        lambda res, hist, c: [
+            item.update(
+                {
+                    "purity": {"schema": 2, "fraud": 6, "purity": 94, "rdns": "114-32-10-9.dynamic-ip.hinet.net"},
+                    "quality": 10,
+                    "quality_100": 92,
+                }
+            )
+            for item in res
+            if item.get("success")
+        ],
+    )
+    verified, new_state = vpntaiwan.collect_and_verify(cfg_on, checker.make_session(2), cached_prev, now=1_750_003_600)
+    assert [v["host"] for v in verified] == ["ok.tw.example"]
+    assert new_state["history"]["vpntw:good"]["ok"] == 1
+    assert new_state["history"]["vpntw:spoof"]["fail_streak"] == 2
+
+    # 下一轮运行: spoof 的 fail_streak=2 >= VPNTAIWAN_MAX_FAILS=2, 必须被自动跳过下线!
+    seen_checked = []
+    monkeypatch.setattr(checker, "check_all", lambda cands, sess, cfg_arg: (seen_checked.extend(c["node_id"] for c in cands) or _fake_check_all(cands, sess, cfg_arg)))
+    verified2, _ = vpntaiwan.collect_and_verify(cfg_on, checker.make_session(2), new_state, now=1_750_007_200)
+    assert seen_checked == ["vpntw:good"]
+    assert [v["host"] for v in verified2] == ["ok.tw.example"]
