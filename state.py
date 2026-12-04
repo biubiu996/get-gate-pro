@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import statistics
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -110,25 +111,177 @@ def filter_blacklisted(
     return kept, skipped
 
 
-def update_stats(
-    stats: dict[str, dict[str, Any]], results: list[dict[str, Any]], cfg: Config
+def _ip_stat_key(item: dict[str, Any]) -> str | None:
+    ip = str((item.get("exit") or {}).get("ip") or item.get("ip") or "").strip()
+    return f"ip:{ip}" if ip else None
+
+
+def _compute_window_metrics(
+    history: list[list[Any]],
+    now: int,
+    window_hours: int = 72,
+    streak_ok: int = 0,
+) -> dict[str, Any]:
+    """根据滚动观测窗口 [ts, ok_int, lat_ms] 计算 24h/72h 在线率、延迟波动与 0-100 稳定性分."""
+    cutoff_72 = now - window_hours * 3600
+    cutoff_24 = now - 24 * 3600
+    recent_72 = [e for e in history if isinstance(e, list) and len(e) >= 2 and int(e[0]) >= cutoff_72]
+    recent_24 = [e for e in recent_72 if int(e[0]) >= cutoff_24]
+
+    n72 = len(recent_72)
+    ok72 = sum(1 for e in recent_72 if int(e[1]) > 0)
+    n24 = len(recent_24)
+    ok24 = sum(1 for e in recent_24 if int(e[1]) > 0)
+
+    lats = [
+        float(e[2])
+        for e in recent_72
+        if int(e[1]) > 0 and len(e) >= 3 and isinstance(e[2], (int, float)) and float(e[2]) > 0
+    ]
+    lat_std = int(round(statistics.pstdev(lats))) if len(lats) >= 2 else 0
+
+    uptime_72 = round(ok72 / n72, 3) if n72 > 0 else None
+    uptime_24 = round(ok24 / n24, 3) if n24 > 0 else None
+
+    # 贝叶斯先验平滑: 新出现 1/1 的节点 (~61分) 绝不会排在稳定在线 24/24h (~95分) 的老节点前面!
+    if n72 > 0:
+        prior_n, prior_rate = 6.0, 0.55
+        smoothed = (ok72 + prior_n * prior_rate) / (n72 + prior_n)
+        score = smoothed * 100.0
+        if lat_std > 250:
+            score -= min(18.0, (lat_std - 250.0) / 45.0)
+        score += min(6.0, max(0, streak_ok) * 0.5)
+        stability_score = max(0, min(100, int(round(score))))
+    else:
+        stability_score = None
+
+    return {
+        "uptime_24h": uptime_24,
+        "uptime_72h": uptime_72,
+        "samples_72h": n72,
+        "latency_std_72h": lat_std if lats else None,
+        "streak_ok": int(streak_ok),
+        "stability_score": stability_score,
+    }
+
+
+def summarize_stability(
+    stats: dict[str, dict[str, Any]],
+    item: dict[str, Any],
+    *,
+    now: int | None = None,
+    window_hours: int = 72,
+) -> dict[str, Any]:
+    """读取节点 (优先 host:port, 回退出口 ip:<ip>) 的 24-72h 在线率、延迟波动与稳定性评分."""
+    ts_now = int(time.time()) if now is None else int(now)
+    rec = stats.get(node_key(item))
+    ip_k = _ip_stat_key(item)
+    ip_rec = stats.get(ip_k) if ip_k else None
+
+    # 若 host:port 样本不足但同一出口 IP 有更完整的历史窗口, 采用样本更丰富的记录
+    chosen = rec
+    if ip_rec and (
+        not chosen
+        or len(ip_rec.get("history") or []) > len((chosen.get("history") or []))
+    ):
+        chosen = ip_rec
+
+    if not isinstance(chosen, dict):
+        return {
+            "stability_rate": None,
+            "uptime_24h": None,
+            "uptime_72h": None,
+            "samples_72h": 0,
+            "latency_std_72h": None,
+            "streak_ok": 0,
+            "stability_score": None,
+        }
+
+    hist = chosen.get("history")
+    if isinstance(hist, list) and hist:
+        metrics = _compute_window_metrics(hist, ts_now, window_hours=window_hours, streak_ok=int(chosen.get("streak_ok") or 0))
+        metrics["stability_rate"] = metrics["uptime_72h"]
+        return metrics
+
+    # 兼容旧版只有 seen/ok 的历史记录
+    seen = int(chosen.get("seen") or 0)
+    ok = int(chosen.get("ok") or 0)
+    rate = round(ok / seen, 3) if seen > 0 else None
+    smoothed = int(round(((ok + 6.0 * 0.55) / (seen + 6.0)) * 100.0)) if seen > 0 else None
+    return {
+        "stability_rate": rate,
+        "uptime_24h": rate,
+        "uptime_72h": rate,
+        "samples_72h": seen,
+        "latency_std_72h": None,
+        "streak_ok": int(chosen.get("streak_ok") or 0),
+        "stability_score": smoothed,
+    }
+
+
+def _update_single_record(
+    stats: dict[str, dict[str, Any]],
+    key: str,
+    ok_flag: bool,
+    lat_ms: int | None,
+    now: int,
+    window_hours: int,
 ) -> None:
-    """更新每个节点的 seen/ok/fail_streak, 并按 STATS_TTL_DAYS 清理过期记录."""
-    now = int(time.time())
+    record = stats.get(key) or {"seen": 0, "ok": 0, "fail_streak": 0, "streak_ok": 0, "history": []}
+    record["seen"] = int(record.get("seen") or 0) + 1
+    if ok_flag:
+        record["ok"] = int(record.get("ok") or 0) + 1
+        record["fail_streak"] = 0
+        record["streak_ok"] = int(record.get("streak_ok") or 0) + 1
+        record["last_ok"] = now
+    else:
+        record["fail_streak"] = int(record.get("fail_streak") or 0) + 1
+        record["streak_ok"] = 0
+        record["last_fail"] = now
+    record["last"] = now
+
+    cutoff = now - window_hours * 3600
+    hist = [
+        e for e in (record.get("history") or [])
+        if isinstance(e, list) and len(e) >= 2 and int(e[0]) >= cutoff
+    ]
+    entry: list[Any] = [now, 1 if ok_flag else 0]
+    if ok_flag and lat_ms is not None and lat_ms > 0:
+        entry.append(int(lat_ms))
+    hist.append(entry)
+    # 防止高频手动触发导致单节点历史膨胀 (最多保留 96 条)
+    if len(hist) > 96:
+        hist = hist[-96:]
+    record["history"] = hist
+
+    metrics = _compute_window_metrics(hist, now, window_hours=window_hours, streak_ok=record["streak_ok"])
+    record.update(metrics)
+    stats[key] = record
+
+
+def update_stats(
+    stats: dict[str, dict[str, Any]],
+    results: list[dict[str, Any]],
+    cfg: Config,
+    *,
+    now: int | None = None,
+) -> None:
+    """更新每个节点及出口 IP 的 seen/ok/fail_streak 与 24-72h 滚动稳定性窗口, 清理过期记录."""
+    ts_now = int(time.time()) if now is None else int(now)
+    window_hours = int(getattr(cfg, "stability_window_hours", 72) or 72)
     for item in results:
-        key = node_key(item)
-        record = stats.get(key) or {"seen": 0, "ok": 0, "fail_streak": 0}
-        record["seen"] = int(record.get("seen") or 0) + 1
-        if item.get("success"):
-            record["ok"] = int(record.get("ok") or 0) + 1
-            record["fail_streak"] = 0
-            record["last_ok"] = now
-        else:
-            record["fail_streak"] = int(record.get("fail_streak") or 0) + 1
-            record["last_fail"] = now
-        record["last"] = now
-        stats[key] = record
-    cutoff = now - cfg.stats_ttl_days * 24 * 3600
+        ok_flag = bool(item.get("success"))
+        raw_lat = item.get("worker_latency_ms")
+        if not isinstance(raw_lat, (int, float)) or raw_lat <= 0:
+            raw_lat = item.get("latency_ms")
+        lat_ms = int(round(float(raw_lat))) if isinstance(raw_lat, (int, float)) and raw_lat > 0 else None
+
+        _update_single_record(stats, node_key(item), ok_flag, lat_ms, ts_now, window_hours)
+        ip_k = _ip_stat_key(item)
+        if ip_k:
+            _update_single_record(stats, ip_k, ok_flag, lat_ms, ts_now, window_hours)
+
+    cutoff = ts_now - cfg.stats_ttl_days * 24 * 3600
     for key in [k for k, v in stats.items() if int(v.get("last") or 0) < cutoff]:
         stats.pop(key, None)
 

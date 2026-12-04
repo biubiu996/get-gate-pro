@@ -79,14 +79,17 @@ def _node_sort_key(node: dict[str, Any]) -> tuple[Any, ...]:
     1. 欺诈分 F 越低越前 (优先多源合计 purity.fraud, 回退 purity.scamalytics; 无分排最后)
     2. 综合分 Q 越高越前 (Q10 > Q9 > ...)
     3. 解锁能力越强越前 (住宅 > 未知 > 机房)
-    4. 实测延迟越低越前
-    5. 同档细分 quality_100 降序 -> 带宽降序
+    4. 历史稳定性 (24-72h 长期在线率 & 低延迟波动) 越高越前 ("一直在线" 优于 "这次碰巧最快"!)
+    5. 实测延迟越低越前
+    6. 同档细分 quality_100 降序 -> 带宽降序
     """
     fraud = purity.effective_fraud(node)
     has_fraud = isinstance(fraud, (int, float))
     quality = node.get("quality")
     has_q = isinstance(quality, (int, float))
     q100 = node.get("quality_100")
+    stab = node.get("stability_score")
+    stab_rank = int(round(float(stab))) if isinstance(stab, (int, float)) else 60
     lat = node.get("worker_latency_ms")
     if lat is None:
         lat = node.get("latency_ms")
@@ -96,6 +99,7 @@ def _node_sort_key(node: dict[str, Any]) -> tuple[Any, ...]:
         0 if has_q else 1,
         -(int(round(float(quality))) if has_q else -1),
         _TYPE_RANK.get(node.get("residential") or "unknown", 2),
+        -stab_rank,
         lat is None,
         int(lat) if isinstance(lat, (int, float)) else 99999,
         -(int(q100) if isinstance(q100, (int, float)) else -1),

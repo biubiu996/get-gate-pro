@@ -24,6 +24,7 @@ from requests.adapters import HTTPAdapter
 
 from config import Config
 from logsetup import get
+import state
 
 log = get("CLOUDFLARE WORKER")
 
@@ -465,12 +466,16 @@ def filter_usable_results(
 ) -> dict[str, int]:
     """实测可用性硬门控: 剔除高延迟、高抖动、无出口 IP 的假活节点, 并附加历史稳定率."""
     dropped = {"high_latency": 0, "high_jitter": 0, "no_exit_ip": 0}
+    win_hours = int(getattr(cfg, "stability_window_hours", 72) or 72)
     for item in results:
-        key = f"{str(item.get('host') or '').strip().lower()}:{int(item.get('port') or 0)}"
-        rec = node_stats.get(key) or {}
-        seen = int(rec.get("seen") or 0)
-        ok = int(rec.get("ok") or 0)
-        item["stability_rate"] = round(ok / seen, 3) if seen > 0 else None
+        stab = state.summarize_stability(node_stats, item, window_hours=win_hours)
+        item["stability_rate"] = stab["stability_rate"]
+        item["uptime_24h"] = stab["uptime_24h"]
+        item["uptime_72h"] = stab["uptime_72h"]
+        item["samples_72h"] = stab["samples_72h"]
+        item["latency_std_72h"] = stab["latency_std_72h"]
+        item["streak_ok"] = stab["streak_ok"]
+        item["stability_score"] = stab["stability_score"]
 
         if not item.get("success"):
             continue

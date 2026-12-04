@@ -518,3 +518,144 @@ def test_tw_counts_in_build_outputs_and_logs(caplog):
         "curated": 2,
     }
     assert any("台湾(TW)节点统计" in rec.message for rec in caplog.records)
+
+
+def test_edge_html_parsing_cfst_csv_cross_voting_and_local_priority(monkeypatch):
+    # 1. HTML 表格解析 (如 uouin / wetest / ip.164746) 只提取真 CF IPv4, 跳过 Akamai 与 CF 盾页
+    html_table = """
+    <html><body><table>
+      <tr><td>104.17.221.125</td><td>55ms</td></tr>
+      <tr><td>23.62.20.87</td><td>Akamai fake</td></tr>
+      <tr><td>162.159.128.34</td><td>62ms</td></tr>
+    </table></body></html>
+    """
+    assert edge.parse_optimal_payload(html_table) == ["104.17.221.125:443", "162.159.128.34:443"]
+
+    cf_challenge = "<html><head><title>Just a moment...</title></head><body>104.17.221.125</body></html>"
+    assert edge.parse_optimal_payload(cf_challenge) == []
+
+    # 2. XIU2/CloudflareSpeedTest result.csv 解析 (保留低丢包真 CF IP 且保持实测排序)
+    cfst_csv = "\n".join(
+        [
+            "IP 地址,已发送,已接收,丢包率,平均延迟,下载速度 (MB/s)",
+            "104.18.10.20,4,4,0.00,48.50,38.12",
+            "23.62.20.87,4,4,0.00,30.00,50.00",     # 非 CF IP -> 剔除
+            "172.64.229.79,4,3,0.25,52.00,25.00",   # 丢包 25% > 10% -> 剔除
+            "162.159.153.144,4,4,0.00,55.20,31.40",
+        ]
+    )
+    assert edge.parse_cfst_csv(cfst_csv, max_loss=0.10) == ["104.18.10.20:443", "162.159.153.144:443"]
+
+    # 3. 公共源交叉投票: 被 >=2 个源共同命中的真 CF IP 排在单源之前
+    fake_sources = {
+        "https://src1.invalid/a": ["104.16.1.1:443", "162.159.128.34:443"],
+        "https://src2.invalid/b": ["172.64.1.1:443", "162.159.128.34:443"],
+        "https://src3.invalid/c": ["162.159.128.34:443", "104.16.1.1:443"],
+    }
+    monkeypatch.setattr(edge, "_fetch_one", lambda url, timeout, session: fake_sources[url])
+    ranked, votes = edge.fetch_optimal_api_endpoints_with_votes(list(fake_sources.keys()), timeout=5)
+    assert ranked[0] == "162.159.128.34:443"
+    assert votes["162.159.128.34:443"] == 3
+    assert ranked[1] == "104.16.1.1:443"
+    assert votes["104.16.1.1:443"] == 2
+
+    # 4. Tier 1 本机实测 LOCAL_CF_IPS 锁定最高优先级, 绝不被海外 Runner 延迟覆盖或重排
+    cfg = config.load_config(
+        env={
+            "CHECK_WORKER": "https://w.example/check?sstp=",
+            "LOCAL_CF_IPS": "172.64.229.79,104.18.10.20",
+            "MAX_EDGE_HOSTS": "4",
+            "EDGE_PROBE": "1",
+        }
+    )
+    monkeypatch.setattr(
+        edge,
+        "fetch_optimal_api_endpoints_with_votes",
+        lambda apis, timeout: (["162.159.128.34:443", "104.17.221.125:443"], {"162.159.128.34:443": 3}),
+    )
+    monkeypatch.setattr(edge, "probe_edge_endpoint", lambda ep, timeout: (ep, 12.0))
+    pool = edge.build_edge_pool(cfg)
+    assert pool[:2] == ["172.64.229.79:443", "104.18.10.20:443"]
+    assert len(pool) == 4
+
+
+def test_rolling_72h_stability_beats_one_off_fast_node():
+    cfg = config.load_config(env={"CHECK_WORKER": "https://w.example/check?sstp="})
+    stats: dict = {}
+    base_ts = 1_750_000_000
+
+    # 模拟老节点 veteran: 连续 24 小时稳定在线, 延迟稳定在 3200±40ms
+    for h in range(24):
+        state.update_stats(
+            stats,
+            [
+                {
+                    "host": "veteran.opengw.net",
+                    "port": 443,
+                    "success": True,
+                    "worker_latency_ms": 3200 + (h % 2) * 40,
+                    "exit": {"ip": "203.0.113.10"},
+                }
+            ],
+            cfg,
+            now=base_ts + h * 3600,
+        )
+
+    # 模拟新节点 flash: 只在最近 1 小时出现过 1 次, 碰巧更快 (2100ms)
+    now_ts = base_ts + 23 * 3600
+    state.update_stats(
+        stats,
+        [
+            {
+                "host": "flash.opengw.net",
+                "port": 443,
+                "success": True,
+                "worker_latency_ms": 2100,
+                "exit": {"ip": "203.0.113.20"},
+            }
+        ],
+        cfg,
+        now=now_ts,
+    )
+
+    # 模拟抽风节点 flappy: 过去 24h 时断时续 (50% 在线, 延迟剧烈波动 1800-4500ms)
+    for h in range(24):
+        state.update_stats(
+            stats,
+            [
+                {
+                    "host": "flappy.opengw.net",
+                    "port": 443,
+                    "success": (h % 2 == 0),
+                    "worker_latency_ms": 1800 if (h % 4 == 0) else 4500,
+                    "exit": {"ip": "203.0.113.30"},
+                }
+            ],
+            cfg,
+            now=base_ts + h * 3600,
+        )
+
+    s_vet = state.summarize_stability(stats, {"host": "veteran.opengw.net", "port": 443, "exit": {"ip": "203.0.113.10"}}, now=now_ts)
+    s_flash = state.summarize_stability(stats, {"host": "flash.opengw.net", "port": 443, "exit": {"ip": "203.0.113.20"}}, now=now_ts)
+    s_flap = state.summarize_stability(stats, {"host": "flappy.opengw.net", "port": 443, "exit": {"ip": "203.0.113.30"}}, now=now_ts)
+
+    assert s_vet["uptime_24h"] == 1.0
+    assert s_vet["uptime_72h"] == 1.0
+    assert s_vet["latency_std_72h"] <= 50
+    assert s_flap["uptime_24h"] == 0.5
+    assert s_flap["latency_std_72h"] >= 1000
+    assert s_vet["stability_score"] > s_flash["stability_score"] + 20
+    assert s_flash["stability_score"] > s_flap["stability_score"]
+
+    # 同一出口 IP 换了端口也能继承该 IP 的 24-72h 稳定性窗口
+    s_same_ip = state.summarize_stability(stats, {"host": "veteran.opengw.net", "port": 995, "exit": {"ip": "203.0.113.10"}}, now=now_ts)
+    assert s_same_ip["samples_72h"] == 24
+    assert s_same_ip["stability_score"] == s_vet["stability_score"]
+
+    # 同等 F/Q/住宅条件下: "一直在线" (veteran) 严格排在 "这次最快" (flash) 与 "抽风" (flappy) 前面!
+    vet_node = {"host": "veteran.opengw.net", "port": 443, "residential": "residential", "purity": {"fraud": 5}, "quality": 10, "worker_latency_ms": 3200, **s_vet}
+    flash_node = {"host": "flash.opengw.net", "port": 443, "residential": "residential", "purity": {"fraud": 5}, "quality": 10, "worker_latency_ms": 2100, **s_flash}
+    flap_node = {"host": "flappy.opengw.net", "port": 443, "residential": "residential", "purity": {"fraud": 5}, "quality": 10, "worker_latency_ms": 1800, **s_flap}
+
+    ordered = sorted([flap_node, flash_node, vet_node], key=output._node_sort_key)
+    assert [n["host"] for n in ordered] == ["veteran.opengw.net", "flash.opengw.net", "flappy.opengw.net"]

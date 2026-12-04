@@ -53,6 +53,7 @@ class Config:
     node_blacklist_fails: int
     blacklist_skip_hours: float
     stats_ttl_days: int
+    stability_window_hours: int = 72
 
     # 实测体验硬门槛 (解决"CI 测得通, 实际用卡死"的核心筛选)
     # 注: CF Worker 实测的是跨太平洋完整 SSTP(TLS+PPP+HTTP) 全链耗时 (日韩 3000-4300ms, 东南亚/澳新 4500-5300ms)
@@ -77,7 +78,11 @@ class Config:
     ip_api_rpm: float = 30.0
     rdns_timeout: float = 1.5
 
-    # 优选入口校验与精简
+    # 优选入口校验与精简 (支持本机 CloudflareSpeedTest 实测最高优先级)
+    local_cf_ips: list[str] = field(default_factory=list)
+    local_cf_csv: str = ""
+    local_cf_ips_url: str = field(default="", repr=False)
+    local_cf_max_loss: float = 0.10
     optimal_apis: list[str] = field(default_factory=list)
     optimal_api_timeout: float = 12.0
     edge_probe: bool = True
@@ -259,6 +264,7 @@ def load_config(env: Mapping[str, str] | None = None, repo_dir: str | None = Non
         node_blacklist_fails=max(0, int(_env_value(env, "NODE_BLACKLIST_FAILS", "4"))),
         blacklist_skip_hours=max(0.0, float(_env_value(env, "BLACKLIST_SKIP_HOURS", "24"))),
         stats_ttl_days=max(1, int(_env_value(env, "STATS_TTL_DAYS", "7"))),
+        stability_window_hours=max(24, min(168, int(_env_value(env, "STABILITY_WINDOW_HOURS", "72")))),
         min_speed_mbps=max(0.0, float(_env_value(env, "MIN_SPEED_MBPS", "15"))),
         max_worker_latency_ms=max(0, int(_env_value(env, "MAX_WORKER_LATENCY_MS", "5600"))),
         max_jitter_ms=max(0, int(_env_value(env, "MAX_JITTER_MS", "1200"))),
@@ -275,6 +281,10 @@ def load_config(env: Mapping[str, str] | None = None, repo_dir: str | None = Non
         ipapi_is_key=_env_value(env, "IPAPI_IS_KEY"),
         ip_api_rpm=max(1.0, min(45.0, float(_env_value(env, "IP_API_RPM", "30")))),
         rdns_timeout=max(0.3, min(5.0, float(_env_value(env, "RDNS_TIMEOUT", "1.5")))),
+        local_cf_ips=split_list(_env_value(env, "LOCAL_CF_IPS")),
+        local_cf_csv=_env_value(env, "LOCAL_CF_CSV"),
+        local_cf_ips_url=_env_value(env, "LOCAL_CF_IPS_URL"),
+        local_cf_max_loss=max(0.0, min(1.0, float(_env_value(env, "LOCAL_CF_MAX_LOSS", "0.10")))),
         optimal_apis=optimal_apis,
         optimal_api_timeout=float(_env_value(env, "OPTIMAL_API_TIMEOUT", "12")),
         edge_probe=_parse_bool(_env_value(env, "EDGE_PROBE", "1"), True),

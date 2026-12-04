@@ -1,5 +1,5 @@
 # 优选 API 默认列表 (一行一个; # 开头为注释)
-# 聚焦三网低延迟亚洲/优选源 (已剔除欧美高延迟段如 DE/US)
+# 聚焦三网低延迟亚洲/优选源 + 多源交叉对照 (公共源作为候选池, 本机实测 LOCAL_CF_IPS 优先级最高)
 # section: ct|cu|cmcc|extra 用于分线路覆盖, 环境变量 OPTIMAL_API_CT/CU/CMCC/EXTRA
 
 # section: ct
@@ -15,6 +15,15 @@ https://cf.090227.xyz/cmcc?ips=30&port=443
 https://090227.pages.dev/bestcf?isp=cmcc&ips=30
 
 # section: extra
+# ZhiXuanWang 优选 (cf-speed-dns)
+https://ip.164746.xyz/ipTop10.html
+# 微测网 CF 优选源站 (三网分线路 JSON API)
+https://www.wetest.vip/api/cf2dns/get_cloudflare_ip?key=o1zrmHAF&type=v4
+# HostMonit CloudFlareYes 源站 (自动 POST 公开免费 key)
+https://api.hostmonit.com/get_optimization_ip
+# uouin CF 优选 (三网表格, 适合多源交叉对照)
+https://api.uouin.com/cloudflare.html
+# 090227 / 030101 / ymyuuu IPDB / bestcf 镜像
 https://addressesapi.090227.xyz/cmcc?ips=30&port=443
 https://addressesapi.090227.xyz/ct?ips=30&port=443
 https://addressesapi.090227.xyz/CloudFlareYes

@@ -83,6 +83,10 @@ CHECK_WORKER="https://your-worker.workers.dev/check?sstp=vpn:vpn@" uv run python
 | `STATIC_LANDING` | 空（可选） | Clash 导出可选固定落地（如 `socks5://user:pass@host:port`），通过 `dialer-proxy` 挂在住宅中转后 |
 | `STATIC_LANDING_TYPE` | `socks5` | 固定落地简写 `host:port` 时的协议类型（`socks5`/`http`/`ss`/`trojan`） |
 | `STATIC_LANDING_NAME` | `🔗 固定落地` | 固定落地在 Clash 里的节点名称 |
+| `LOCAL_CF_IPS` | 空（可选） | 本机实测最优 CF IP（逗号分隔，Tier 1 最高优先，绝不被海外 Runner 重排） |
+| `LOCAL_CF_CSV` | 空（可选） | `XIU2/CloudflareSpeedTest` 导出的 `result.csv` 路径 |
+| `LOCAL_CF_IPS_URL` | 空（可选） | 远程托管的本机实测 IP/CSV 地址 |
+| `STABILITY_WINDOW_HOURS` | `72` | 节点/出口 IP 历史在线率与延迟波动统计窗口（小时，24–168） |
 | `EDGE_PROBE` | `1` | 开启真 Cloudflare CIDR 校验与 TCP/TLS 443 测活 |
 | `MAX_EDGE_HOSTS` | `12` | 仅保留最快的 Top N 优选入口 |
 | `SSTP_RESCUE` | `0` | 禁止空握手复活 Worker 失败僵尸节点 |

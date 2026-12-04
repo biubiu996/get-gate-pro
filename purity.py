@@ -499,6 +499,15 @@ def quality_score_100(node: dict[str, Any]) -> int:
         total_10 = 0.85 * core_10 + 0.15 * speed_s
     else:
         total_10 = core_10
+
+    # 有足够历史观测 (>=3 轮) 时, 将 24-72h 稳定性微调融入综合体验分 (一直在线加分, 频繁抽风/高波动扣分)
+    samples_72h = int(node.get("samples_72h") or 0)
+    stab_score = node.get("stability_score")
+    if samples_72h >= 3 and isinstance(stab_score, (int, float)):
+        if stab_score >= 85:
+            total_10 += 0.3
+        elif stab_score < 60:
+            total_10 -= min(1.0, (60.0 - float(stab_score)) / 30.0)
     return max(0, min(100, int(round(total_10 * 10.0))))
 
 

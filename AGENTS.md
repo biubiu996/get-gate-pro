@@ -13,11 +13,11 @@ Automated VPN Gate SSTP node collector, verifier, Cloudflare Anycast edge valida
 - `checker.py`:
   - Direct mode (`CHECK_WORKER` / Secret `DOMAIN`): concurrent multi-sample Cloudflare Worker full-tunnel SSTP checks.
   - Hybrid upstream mode (`UPSTREAM_DATA_URL`): strips `sstp_probe`-only zombies, restores real `worker_latency_ms`, balances candidates round-robin across countries, and runs live 2-sample TLS + `SSTP_DUPLEX_POST` liveness checks.
-- `edge.py`: Merges `edge_hosts.txt` + `optimal_apis.txt`, validates real Cloudflare Anycast IPv4 CIDRs (rejecting Akamai/non-CF/private IPs), TCP+TLS probes endpoints, selects top fast edges.
+- `edge.py`: 3-tier Cloudflare edge pool: Tier 1 self-measured (`LOCAL_CF_IPS` / `LOCAL_CF_CSV` [XIU2 `CloudflareSpeedTest`] / `LOCAL_CF_IPS_URL`, locked at front in user-measured order) -> Tier 2 cross-source voted public APIs (`090227`, `030101`, `ymyuuu`, `bestcf`, `ZhiXuanWang`, `wetest.vip`, `HostMonit`, `uouin`) -> Tier 3 `edge_hosts.txt`, with strict Cloudflare CIDR + TCP/TLS validation. Helper CLI: `tools/local_cf_bench.py`.
 - `purity.py`: Zero-cost multi-source IP purity aggregator (`ip-api.com` rate-limited/batch, `ipapi.is` with 402/429 circuit-breaker, optional free `ipinfo.io`, `Scamalytics`, `rDNS`) outputting `schema: 2` (`purity`, `fraud`, `scamalytics`, `sources`) + `quality_100` / `quality` (`Q0–Q10`), and re-classifying nodes with multi-source evidence.
 - `output.py`: Applies `RESIDENTIAL_ONLY`, `PREFER_COUNTRIES` (`TW,JP,KR`), strict `F -> Q -> unlock -> latency` ranking, round-robin multi-country curation, Taiwan (`TW`) count logging/stats (`stats.tw_counts`), and writes `data.json`, `index.html`, `nodes.txt`, `nodes-lite.txt`, and optional `clash.yaml`.
 - `clash_export.py` & `clash/edgetunnel-lite-override.js`: Native lightweight Mihomo/Clash YAML builder (including optional `STATIC_LANDING` via Mihomo `dialer-proxy` chained behind residential transit) and client override script (`.mrs` binary rulesets, no `load-balance` storms, AI/streaming region isolation).
-- `state.py`: Previous-run state loader, failure tracking, and blacklist handling (`blacklist.txt`).
+- `state.py`: Previous-run state loader, blacklist handling (`blacklist.txt`), and 24–72h rolling per-node & per-exit-IP uptime/latency-stddev stability window (`stability_score`).
 - `.github/workflows/check.yml`: Hourly + manual (`workflow_dispatch`) CI & GitHub Pages deployment workflow using `uv`.
 - `tests/test_pipeline.py`: Unit tests + native `mihomo` config validation (when `mihomo-smart` is available locally).
 
@@ -66,8 +66,9 @@ Never write test artifacts into the repository working tree (use a temporary dir
   1. Fraud score `F` ascending (unscored last)
   2. Quality score `Q` descending (`Q10` before `Q9`)
   3. Unlock/network type strength (`residential` > `unknown` > `datacenter`)
-  4. Real measured latency ascending
-  5. `quality_100` descending -> `speed_mbps` descending
+  4. Rolling 24–72h historical stability (`stability_score` descending: consistently online + low latency jitter beats a one-off fast node!)
+  5. Real measured latency ascending
+  6. `quality_100` descending -> `speed_mbps` descending
 
 ### 3.2 Real SSTP Full-Tunnel Latency & Liveness Calibration
 - Cloudflare CheckSocks5 Workers typically execute from a US colo and run a complete SSTP handshake (`TCP + TLS + SSTP_DUPLEX_POST + PPP LCP/CHAP/IPCP + HTTP trace`).
