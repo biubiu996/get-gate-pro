@@ -229,9 +229,11 @@ def load_config(env: Mapping[str, str] | None = None, repo_dir: str | None = Non
         f"{site_url}/{(secret_key + '/') if secret_key else ''}data.json"
     )
 
-    prefer_raw = env.get("PREFER_COUNTRIES")
-    if prefer_raw is None:
+    prefer_raw = _env_value(env, "PREFER_COUNTRIES")
+    if not prefer_raw:
         prefer_countries = ["TW", "JP", "KR"]
+    elif prefer_raw.lower() in ("none", "off", "-"):
+        prefer_countries = []
     else:
         prefer_countries = [c.upper() for c in split_list(prefer_raw)]
 

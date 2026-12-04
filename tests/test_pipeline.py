@@ -413,6 +413,10 @@ def test_prefer_countries_protects_tw_from_large_jp_pool():
     assert len(tw_selected) == 2
     assert selected[0]["country_code"] == "TW"
 
+    # GitHub Actions 未设 vars.PREFER_COUNTRIES 时会注入空串 "", 必须保持默认 TW,JP,KR; 显式 none 才清空
+    assert config.load_config(env={"CHECK_WORKER": "https://w.example/check?sstp=", "PREFER_COUNTRIES": ""}).prefer_countries == ["TW", "JP", "KR"]
+    assert config.load_config(env={"CHECK_WORKER": "https://w.example/check?sstp=", "PREFER_COUNTRIES": "none"}).prefer_countries == []
+
 
 def test_curated_fraud_cap_uses_combined_fraud_and_legacy_scamalytics():
     pool = [
