@@ -53,7 +53,7 @@ NETWORK_BUCKETS = (
     ("unknown", "未知"),
 )
 
-_TYPE_RANK = {"residential": 0, "datacenter": 1, "unknown": 2}
+_TYPE_RANK = {"residential": 0, "unknown": 1, "datacenter": 2}
 # 常见热门地区靠前展示, 同时完整保留全球所有可用国家以保证国家丰富度
 _REGION_PRIORITY = {
     "JP": 0, "KR": 1, "US": 2, "SG": 3, "HK": 4, "TW": 5, "GB": 6, "UK": 6,
