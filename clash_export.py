@@ -89,11 +89,19 @@ def _split_entry(entry: str) -> tuple[str, int]:
     return entry, 443
 
 
+# 不支持主流 AI (OpenAI/Claude/Gemini/Antigravity) 的受限地区
+_AI_UNSUPPORTED = {"CN", "HK", "MO", "RU", "IR", "BY", "KP", "SY", "CU", "VE"}
+# 不支持主流国际流媒体 (Netflix/Disney+/YouTube Premium) 的受限地区
+_STREAMING_UNSUPPORTED = {"CN", "RU", "IR", "BY", "KP", "SY", "CU"}
+
+
 def build_clash_config(entries: list[dict[str, Any]], cfg: Config) -> dict[str, Any]:
     """构建精简高性能 Mihomo/Clash 配置字典."""
     proxies: list[dict[str, Any]] = []
     by_region: dict[str, list[str]] = {}
     all_names: list[str] = []
+    ai_names: list[str] = []
+    streaming_names: list[str] = []
 
     base_path = cfg.edt_ws_path if cfg.edt_ws_path.startswith("/") else f"/{cfg.edt_ws_path}"
     for item in entries:
@@ -121,8 +129,12 @@ def build_clash_config(entries: list[dict[str, Any]], cfg: Config) -> dict[str, 
             }
         )
         all_names.append(label)
-        code = item.get("country_code") or "OTHER"
+        code = str(item.get("country_code") or "OTHER").upper()
         by_region.setdefault(code, []).append(label)
+        if code not in _AI_UNSUPPORTED:
+            ai_names.append(label)
+        if code not in _STREAMING_UNSUPPORTED:
+            streaming_names.append(label)
 
     # 按区域组建轻量 url-test (禁止 load-balance 漂移 IP, lazy: true 避免后台风暴!)
     region_groups: list[dict[str, Any]] = []
@@ -130,8 +142,10 @@ def build_clash_config(entries: list[dict[str, Any]], cfg: Config) -> dict[str, 
     region_defs = [
         ("🇯🇵 日本优选", ("JP",)),
         ("🇰🇷 韩国优选", ("KR",)),
-        ("🇸🇬 新加坡/港台", ("SG", "HK", "TW")),
-        ("🇺🇸 美国/北美", ("US", "CA")),
+        ("🇸🇬 新加坡/台湾", ("SG", "TW")),
+        ("🇺🇸 美国/北美", ("US", "CA", "MX")),
+        ("🇪🇺 欧洲优选", ("GB", "UK", "DE", "FR", "NL", "IT", "CH", "SE", "RO", "LV", "UA")),
+        ("🌏 东南亚/澳新", ("TH", "VN", "ID", "MY", "PH", "AU", "NZ", "AE")),
     ]
     for gname, codes in region_defs:
         members: list[str] = []
@@ -151,9 +165,10 @@ def build_clash_config(entries: list[dict[str, Any]], cfg: Config) -> dict[str, 
             )
             region_group_names.append(gname)
 
-    asia_members = [n for c in ("JP", "SG", "HK", "TW", "KR") for n in by_region.get(c, [])]
-    auto_members = (asia_members or all_names)[:15]
-    dns_members = (asia_members or all_names)[:6]
+    asia_ai_members = [n for c in ("JP", "SG", "TW", "KR") for n in by_region.get(c, [])]
+    auto_members = (asia_ai_members or ai_names or all_names)[:15]
+    dns_members = (asia_ai_members or ai_names or all_names)[:6]
+    ai_region_names = [g for g in ("🇺🇸 美国/北美", "🇯🇵 日本优选", "🇰🇷 韩国优选", "🇸🇬 新加坡/台湾", "🇪🇺 欧洲优选", "🌏 东南亚/澳新") if g in region_group_names]
 
     proxy_groups: list[dict[str, Any]] = [
         {
@@ -173,9 +188,7 @@ def build_clash_config(entries: list[dict[str, Any]], cfg: Config) -> dict[str, 
         {
             "name": "🤖 AI & Antigravity",
             "type": "select",
-            "proxies": [g for g in ("🇺🇸 美国/北美", "🇯🇵 日本优选", "🇸🇬 新加坡/港台") if g in region_group_names]
-            + ["⚡ 自动优选", "🚀 节点选择"]
-            + all_names[:12],
+            "proxies": ai_region_names + ["⚡ 自动优选"] + (ai_names or all_names)[:15],
         },
         {
             "name": "💻 GitHub & 开发",
@@ -190,7 +203,7 @@ def build_clash_config(entries: list[dict[str, Any]], cfg: Config) -> dict[str, 
         {
             "name": "📺 国际流媒体",
             "type": "select",
-            "proxies": ["⚡ 自动优选", "🚀 节点选择"] + region_group_names,
+            "proxies": ["⚡ 自动优选"] + region_group_names + (streaming_names or all_names)[:20],
         },
         {
             "name": "📱 Telegram & Discord",

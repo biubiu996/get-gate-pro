@@ -39,19 +39,28 @@ function main(config) {
   config.proxies = keptProxies;
   const allNames = keptProxies.map((p) => p.name);
 
+  const AI_UNSUPPORTED_RE = /俄罗斯|伊朗|白俄罗斯|朝鲜|叙利亚|古巴|委内瑞拉|香港|澳门|中国|(?<![A-Z])(RU|IR|BY|KP|SY|CU|VE|HK|MO|CN)(?![A-Z])/i;
+  const STREAM_UNSUPPORTED_RE = /俄罗斯|伊朗|白俄罗斯|朝鲜|叙利亚|古巴|中国|(?<![A-Z])(RU|IR|BY|KP|SY|CU|CN)(?![A-Z])/i;
+
   const pickBy = (re) => allNames.filter((n) => re.test(n));
+  const aiNames = allNames.filter((n) => !AI_UNSUPPORTED_RE.test(n));
+  const streamNames = allNames.filter((n) => !STREAM_UNSUPPORTED_RE.test(n));
   const jp = pickBy(/日本|JP|Tokyo/i);
   const kr = pickBy(/韩国|KR|Seoul/i);
-  const sg = pickBy(/新加坡|狮城|SG|香港|HK|台湾|TW/i);
-  const us = pickBy(/美国|US|加拿大|CA/i);
+  const sg = pickBy(/新加坡|狮城|SG|台湾|TW/i);
+  const us = pickBy(/美国|US|加拿大|CA|墨西哥|MX/i);
+  const eu = pickBy(/英国|GB|UK|德国|DE|法国|FR|荷兰|NL|意大利|IT|瑞士|CH|瑞典|SE|罗马尼亚|RO|拉脱维亚|LV|乌克兰|UA/i);
+  const sea = pickBy(/泰国|TH|越南|VN|印度尼西亚|印尼|ID|澳大利亚|AU|阿联酋|AE/i);
 
   const regionGroups = [];
   const regionNames = [];
   for (const [name, list] of [
     ["🇯🇵 日本优选", jp],
     ["🇰🇷 韩国优选", kr],
-    ["🇸🇬 亚太其他", sg],
+    ["🇸🇬 新加坡/台湾", sg],
     ["🇺🇸 北美优选", us],
+    ["🇪🇺 欧洲优选", eu],
+    ["🌏 东南亚/澳新", sea],
   ]) {
     if (list.length > 0) {
       regionGroups.push({
@@ -68,10 +77,10 @@ function main(config) {
   }
 
   const asiaTop = [...jp, ...sg, ...kr].slice(0, 12);
-  const autoList = asiaTop.length > 0 ? asiaTop : allNames.slice(0, 12);
+  const autoList = asiaTop.length > 0 ? asiaTop : (aiNames.length > 0 ? aiNames : allNames).slice(0, 12);
   const dnsList = autoList.slice(0, 6);
 
-  // 2. 重建清爽分组 (彻底淘汰 load-balance 风暴)
+  // 2. 重建清爽分组 (全国家保留在节点选择, 不支持 AI/流媒体的受限国家绝不分配到 AI/流媒体组)
   config["proxy-groups"] = [
     {
       name: "🚀 节点选择",
@@ -91,10 +100,18 @@ function main(config) {
       name: "🤖 AI & Antigravity",
       type: "select",
       proxies: [
-        ...regionNames.filter((n) => /北美|日本|亚太/.test(n)),
+        ...regionNames.filter((n) => /北美|日本|韩国|新加坡|欧洲|东南亚/.test(n)),
         "⚡ 自动优选",
-        "🚀 节点选择",
-        ...allNames.slice(0, 12),
+        ...(aiNames.length > 0 ? aiNames : allNames).slice(0, 15),
+      ],
+    },
+    {
+      name: "📺 国际流媒体",
+      type: "select",
+      proxies: [
+        "⚡ 自动优选",
+        ...regionNames,
+        ...(streamNames.length > 0 ? streamNames : allNames).slice(0, 20),
       ],
     },
     {

@@ -126,7 +126,7 @@ def test_curation_caps_nodes_and_exports_valid_clash_yaml():
         }
     )
     results = []
-    for code, cname in [("JP", "Japan"), ("KR", "Korea"), ("US", "United States")]:
+    for code, cname in [("JP", "Japan"), ("KR", "Korea"), ("US", "United States"), ("RU", "Russia")]:
         for i in range(15):
             results.append(
                 {
@@ -148,9 +148,18 @@ def test_curation_caps_nodes_and_exports_valid_clash_yaml():
                     "quality": 9,
                 }
             )
-    data = output.build_outputs(results, 45, 45, "test", cfg)
+    data = output.build_outputs(results, 60, 60, "test", cfg)
     assert data["stats"]["success"] == 12
     assert all(g["count"] <= 5 for g in data["countries"].values())
+    assert "Russia" in data["countries"]  # 全国家丰富保留
+
+    # 校验不支持 AI/流媒体的国家 (如俄罗斯) 留在总节点选择, 但绝不进入 AI / 流媒体规则组
+    entries_check = output.format_node_entries(data["available"], ["104.17.149.220:443"])
+    clash_cfg = clash_export.build_clash_config(entries_check, cfg)
+    groups_by_name = {g["name"]: g["proxies"] for g in clash_cfg["proxy-groups"]}
+    assert any("俄罗斯" in p for p in groups_by_name["🚀 节点选择"])
+    assert not any("俄罗斯" in p for p in groups_by_name["🤖 AI & Antigravity"])
+    assert not any("俄罗斯" in p for p in groups_by_name["📺 国际流媒体"])
 
     with tempfile.TemporaryDirectory() as tmp:
         cfg_tmp = config.load_config(
