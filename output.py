@@ -64,18 +64,30 @@ _EXCLUDED_COUNTRIES = {"CN"}
 
 
 def _node_sort_key(node: dict[str, Any]) -> tuple[Any, ...]:
-    """原仓库排序规则: 欺诈分 F 越低越靠前 -> 同分住宅优先 -> 实测延迟越低越靠前 -> 带宽降序 -> 无分排最后."""
+    """01/02/03 编号与精选排序规则:
+    1. 欺诈分 F 越低越前 (无分排最后)
+    2. 综合分 Q 越高越前 (Q10 > Q9 > ...)
+    3. 解锁能力越强越前 (住宅 > 未知 > 机房)
+    4. 实测延迟越低越前
+    5. 同档细分 quality_100 降序 -> 带宽降序
+    """
     fraud = (node.get("purity") or {}).get("scamalytics")
     has_fraud = isinstance(fraud, (int, float))
+    quality = node.get("quality")
+    has_q = isinstance(quality, (int, float))
+    q100 = node.get("quality_100")
     lat = node.get("worker_latency_ms")
     if lat is None:
         lat = node.get("latency_ms")
     return (
         0 if has_fraud else 1,
         int(round(float(fraud))) if has_fraud else 999,
+        0 if has_q else 1,
+        -(int(round(float(quality))) if has_q else -1),
         _TYPE_RANK.get(node.get("residential") or "unknown", 2),
         lat is None,
         int(lat) if isinstance(lat, (int, float)) else 99999,
+        -(int(q100) if isinstance(q100, (int, float)) else -1),
         -(float(node.get("speed_mbps") or 0.0)),
         node.get("host") or "",
     )

@@ -83,10 +83,16 @@ def test_filter_usable_results_drops_slow_and_high_jitter():
 
 
 def test_original_fq_rules_and_sorting():
-    clean_res = {
-        "host": "clean.opengw.net", "port": 443, "residential": "residential",
+    clean_res_fast = {
+        "host": "clean-fast.opengw.net", "port": 443, "residential": "residential",
         "country_code": "JP", "country": "Japan",
-        "worker_latency_ms": 3400, "latency_ms": 3400, "jitter_ms": 120,
+        "worker_latency_ms": 3000, "latency_ms": 3000, "jitter_ms": 100,
+        "purity": {"purity": 100, "scamalytics": 0},
+    }
+    clean_res_slow = {
+        "host": "clean-slow.opengw.net", "port": 443, "residential": "residential",
+        "country_code": "JP", "country": "Japan",
+        "worker_latency_ms": 5400, "latency_ms": 5400, "jitter_ms": 120,
         "purity": {"purity": 100, "scamalytics": 0},
     }
     clean_dc = {
@@ -101,17 +107,25 @@ def test_original_fq_rules_and_sorting():
         "worker_latency_ms": 1500, "latency_ms": 1500, "jitter_ms": 50,
         "purity": {"purity": 85, "scamalytics": 15},
     }
-    for n in (clean_res, clean_dc, higher_fraud):
+    for n in (clean_res_fast, clean_res_slow, clean_dc, higher_fraud):
+        n["quality_100"] = purity.quality_score_100(n)
         n["quality"] = purity.quality_score(n)
-    # 0 欺诈住宅即便无速度字段也应正常获得 Q10 (不再被压到 Q7)
-    assert clean_res["quality"] == 10
-    assert clean_dc["quality"] < clean_res["quality"]
-    # 原仓库排序规则: F 越低越靠前 -> 同 F 住宅优先于机房
-    ordered = sorted([higher_fraud, clean_dc, clean_res], key=output._node_sort_key)
-    assert [n["host"] for n in ordered] == ["clean.opengw.net", "dc.opengw.net", "dirty.opengw.net"]
+    # 0 欺诈低延迟住宅应获 Q10, 高延迟住宅 Q9, 机房更低
+    assert clean_res_fast["quality"] == 10
+    assert clean_res_slow["quality"] == 9
+    assert clean_dc["quality"] < clean_res_slow["quality"]
+    # 01 编号排序规则: 欺诈分 F 升序 -> 综合分 Q 降序 -> 解锁能力(住宅优先) -> 延迟升序
+    ordered = sorted([higher_fraud, clean_dc, clean_res_slow, clean_res_fast], key=output._node_sort_key)
+    assert [n["host"] for n in ordered] == [
+        "clean-fast.opengw.net",
+        "clean-slow.opengw.net",
+        "dc.opengw.net",
+        "dirty.opengw.net",
+    ]
     # 原仓库命名顺序: 国家-类型-序号-F<欺诈>-Q<综合>
-    entries = output.format_node_entries([clean_res], ["104.17.149.220:443"])
+    entries = output.format_node_entries([clean_res_slow, clean_res_fast], ["104.17.149.220:443"])
     assert entries[0]["label"] == "日本-住宅-01-F0-Q10"
+    assert entries[1]["label"] == "日本-住宅-02-F0-Q9"
 
 
 def test_curation_caps_nodes_and_exports_valid_clash_yaml():

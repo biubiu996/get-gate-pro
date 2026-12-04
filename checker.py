@@ -398,9 +398,13 @@ def check_from_upstream(
     def _cand_key(n: dict[str, Any]) -> tuple[Any, ...]:
         fraud = (n.get("purity") or {}).get("scamalytics")
         has_f = isinstance(fraud, (int, float))
+        q = n.get("quality")
+        has_q = isinstance(q, (int, float))
         return (
             0 if has_f else 1,
             int(fraud) if has_f else 100,
+            0 if has_q else 1,
+            -(int(round(float(q))) if has_q else -1),
             0 if n.get("residential") == "residential" else 1,
             int(n.get("worker_latency_ms") or 99999),
         )
