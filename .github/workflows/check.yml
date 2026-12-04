@@ -15,12 +15,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  check:
+  build:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -57,6 +54,10 @@ jobs:
           STATIC_LANDING_USER: ${{ secrets.STATIC_LANDING_USER }}
           STATIC_LANDING_PASSWORD: ${{ secrets.STATIC_LANDING_PASSWORD }}
           STATIC_LANDING_CIPHER: ${{ vars.STATIC_LANDING_CIPHER }}
+          ENABLE_VPNTAIWAN: ${{ vars.ENABLE_VPNTAIWAN }}
+          VPNTAIWAN_FETCH_INTERVAL_HOURS: ${{ vars.VPNTAIWAN_FETCH_INTERVAL_HOURS }}
+          VPNTAIWAN_COUNTRIES: ${{ vars.VPNTAIWAN_COUNTRIES }}
+          EXTRA_BAD_ASNS: ${{ vars.EXTRA_BAD_ASNS }}
 
       - name: Configure Pages
         uses: actions/configure-pages@v6
@@ -66,6 +67,14 @@ jobs:
         with:
           path: 'public'
 
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
