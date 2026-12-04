@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import logging
 import os
 import subprocess
 import tempfile
@@ -14,6 +15,7 @@ import edge
 import output
 import purity
 import sources
+import state
 
 
 def _make_ovpn_b64(port: int = 443, proto: str = "tcp") -> str:
@@ -206,3 +208,313 @@ def test_curation_caps_nodes_and_exports_valid_clash_yaml():
             os.makedirs(val_dir, exist_ok=True)
             proc = subprocess.run([mihomo, "-t", "-d", val_dir, "-f", os.path.join(tmp, "clash.yaml")], capture_output=True, text=True)
             assert proc.returncode == 0, f"mihomo -t failed: {proc.stdout} {proc.stderr}"
+
+
+def test_classify_network_asn_rdns_and_multisource_consensus():
+    # 台湾 HiNet ASN 3462 与正式 org (Data Communication Business Group) -> residential
+    assert checker.classify_network("vpn12345.opengw.net", None, asn=3462) == "residential"
+    assert checker.classify_network("vpn12345.opengw.net", None, asn="AS3462") == "residential"
+    assert checker.classify_network("vpn12345.opengw.net", "Data Communication Business Group") == "residential"
+    assert checker.classify_network("vpn12345.opengw.net", "FarEasTone Telecommunications") == "residential"
+
+    # 黑名单 ASN (Cloudflare / M247 / TANet / WIDE) -> datacenter
+    assert checker.classify_network("vpn12345.opengw.net", None, asn=13335) == "datacenter"
+    assert checker.classify_network("vpn12345.opengw.net", None, asn="AS9009") == "datacenter"
+    assert checker.classify_network("vpn12345.opengw.net", None, asn=1659) == "datacenter"
+    assert checker.classify_network("vpn12345.opengw.net", None, asn=2500) == "datacenter"
+
+    # 不再将 vpn12345* 主机名或单源 is_datacenter=False 盲判住宅
+    assert checker.classify_network("vpn12345.opengw.net", None) == "unknown"
+    assert checker.classify_network("vpn12345.opengw.net", None, is_datacenter=False) == "unknown"
+    assert checker.classify_network("vpnv99999.opengw.net", None, is_datacenter=False) == "unknown"
+
+    # public-vpn* 公共节点 -> datacenter
+    assert checker.classify_network("public-vpn-108.opengw.net", None) == "datacenter"
+
+    # rDNS 判定: HiNet 动态段 -> residential; 学术研究网 -> datacenter
+    assert checker.classify_network("vpn12345.opengw.net", None, rdns="1-2-3-4.dynamic-ip.hinet.net") == "residential"
+    assert checker.classify_network("vpn12345.opengw.net", None, rdns="host.rev.sbg.ac.at") == "datacenter"
+
+    # 多源 hosting=True (2+ 源一致) 即使 org 含 KT / ASN 在 RESI_ASNS 也判 datacenter
+    assert (
+        checker.classify_network(
+            "vpn12345.opengw.net",
+            "KT Corporation",
+            asn=4766,
+            flags={
+                "ip_api": {"hosting": True, "proxy": False, "org": "KT Corporation"},
+                "ipapi_is": {"datacenter": True, "proxy": False, "org": "KT Corporation"},
+            },
+        )
+        == "datacenter"
+    )
+
+
+def test_purity_multisource_synthesis_and_cache_reuse(monkeypatch):
+    # 1. 仅 Scamalytics=18 -> fraud=18, purity=82
+    only_scam = purity.synthesize_purity(scamalytics=18)
+    assert only_scam is not None
+    assert only_scam["fraud"] == 18
+    assert only_scam["purity"] == 82
+    assert only_scam["scamalytics"] == 18
+
+    # 2. Scamalytics 缺失, 但 ip-api 标 hosting=True -> 高欺诈、类型倾向 datacenter, 且能出 Q 分
+    no_scam_dc = purity.synthesize_purity(
+        scamalytics=None,
+        ip_api={"asn": 14061, "org": "DigitalOcean", "isp": "DigitalOcean", "hosting": True, "proxy": False, "mobile": False},
+    )
+    assert no_scam_dc is not None
+    assert no_scam_dc["fraud"] >= 65
+    assert no_scam_dc["purity"] <= 35
+    assert no_scam_dc["network_type"] == "datacenter"
+    node_no_scam = {"residential": "datacenter", "worker_latency_ms": 2000, "purity": no_scam_dc}
+    assert purity.quality_score(node_no_scam) is not None
+
+    # 3. 两源冲突: Scamalytics=10 vs 多源 hosting=True (85) -> 0.6*10 + 0.4*85 = 40
+    conflict = purity.synthesize_purity(
+        scamalytics=10,
+        ip_api={"asn": 4766, "org": "KT Corporation", "hosting": True, "proxy": False, "mobile": False},
+        ipapi_is={"asn": 4766, "org": "KT Corporation", "datacenter": True, "proxy": False, "vpn": False, "tor": False, "abuser": False},
+    )
+    assert conflict is not None
+    assert conflict["fraud"] == 40
+    assert conflict["purity"] == 60
+    assert conflict["network_type"] == "datacenter"
+
+    # 4. schema>=2 缓存命中 (含 ip_api/ipapi_is 源摘要) 不再重复请求外部接口
+    calls = {"count": 0}
+
+    def _boom(*args, **kwargs):
+        calls["count"] += 1
+        raise AssertionError("Should not query external source on schema=2 cache hit")
+
+    monkeypatch.setattr(purity, "score_ip", _boom)
+    monkeypatch.setattr(purity, "fetch_ip_api_batch", _boom)
+
+    cached_purity = {
+        "schema": 2,
+        "purity": 90,
+        "fraud": 10,
+        "scamalytics": None,
+        "network_type": "residential",
+        "asn": 3462,
+        "org": "Data Communication Business Group",
+        "rdns": "1-2-3-4.dynamic-ip.hinet.net",
+        "sources": {
+            "ip_api": {"asn": 3462, "org": "Data Communication Business Group", "hosting": False, "proxy": False},
+            "ipapi_is": {"asn": 3462, "org": "Chunghwa Telecom", "datacenter": False, "proxy": False},
+        },
+    }
+    history = [{"host": "tw01.opengw.net", "port": 443, "exit": {"ip": "114.32.1.1"}, "purity": cached_purity}]
+    results = [
+        {
+            "host": "tw01.opengw.net",
+            "port": 443,
+            "success": True,
+            "residential": "unknown",
+            "worker_latency_ms": 2200,
+            "exit": {"ip": "114.32.1.1"},
+        }
+    ]
+    cfg = config.load_config(env={"CHECK_WORKER": "https://w.example/check?sstp="})
+    annotated = purity.annotate(results, history, cfg)
+    assert annotated == 1
+    assert calls["count"] == 0
+    assert results[0]["residential"] == "residential"
+    assert results[0]["quality"] is not None
+
+    # 5. state.fetch_previous_state 接受只有 purity.fraud (无 scamalytics) 的历史节点
+    class _FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {
+                "available": [
+                    {
+                        "host": "tw01.opengw.net",
+                        "port": 443,
+                        "country": "Taiwan",
+                        "country_code": "TW",
+                        "exit": {"ip": "114.32.1.1"},
+                        "purity": cached_purity,
+                        "quality": 9,
+                        "quality_100": 92,
+                    }
+                ],
+                "node_stats": {},
+            }
+
+    monkeypatch.setattr(state.requests, "get", lambda *a, **kw: _FakeResp())
+    prev = state.fetch_previous_state("https://example.invalid/data.json", timeout=5)
+    assert len(prev.nodes) == 1
+    assert prev.nodes[0]["host"] == "tw01.opengw.net"
+
+
+def test_residential_only_filters_strictly_without_dc_fallback():
+    nodes = [
+        {"host": "r1.opengw.net", "port": 443, "country_code": "JP", "residential": "residential", "purity": {"fraud": 10}, "quality": 9, "worker_latency_ms": 3000},
+        {"host": "d1.opengw.net", "port": 443, "country_code": "JP", "residential": "datacenter", "purity": {"fraud": 5}, "quality": 7, "worker_latency_ms": 1500},
+        {"host": "u1.opengw.net", "port": 443, "country_code": "KR", "residential": "unknown", "purity": {"fraud": 20}, "quality": 7, "worker_latency_ms": 2000},
+    ]
+    # RESIDENTIAL_ONLY=1 只留 residential
+    only_res = output.select_curated_nodes(nodes, max_per_country=10, max_total=20, max_fraud_score=45, residential_only=True)
+    assert [n["host"] for n in only_res] == ["r1.opengw.net"]
+
+    # RESIDENTIAL_ONLY=1 且全为机房/未知时必须返回空, 绝不把机房保底塞回来
+    dc_only_pool = nodes[1:]
+    empty_res = output.select_curated_nodes(dc_only_pool, max_per_country=10, max_total=20, max_fraud_score=45, residential_only=True)
+    assert empty_res == []
+
+    # RESIDENTIAL_ONLY=0 保持原有行为 (全部保留)
+    normal = output.select_curated_nodes(nodes, max_per_country=10, max_total=20, max_fraud_score=45, residential_only=False)
+    assert len(normal) == 3
+
+
+def test_prefer_countries_protects_tw_from_large_jp_pool():
+    pool = []
+    # 2 个高质量 TW 节点 + 30 个 JP 节点, 总量上限 12, PREFER_COUNTRIES=TW,JP,KR
+    for i in range(2):
+        pool.append(
+            {
+                "host": f"tw{i:02d}.opengw.net",
+                "port": 443,
+                "country": "Taiwan",
+                "country_code": "TW",
+                "residential": "residential",
+                "purity": {"fraud": 5, "purity": 95},
+                "quality": 10,
+                "quality_100": 96 - i,
+                "worker_latency_ms": 2500 + i * 50,
+            }
+        )
+    for i in range(30):
+        pool.append(
+            {
+                "host": f"jp{i:02d}.opengw.net",
+                "port": 443,
+                "country": "Japan",
+                "country_code": "JP",
+                "residential": "residential",
+                "purity": {"fraud": 2, "purity": 98},
+                "quality": 10,
+                "quality_100": 98 - (i % 5),
+                "worker_latency_ms": 2200 + i * 20,
+            }
+        )
+    selected = output.select_curated_nodes(
+        pool,
+        max_per_country=10,
+        max_total=12,
+        max_fraud_score=45,
+        prefer_countries=["TW", "JP", "KR"],
+    )
+    assert len(selected) == 12
+    tw_selected = [n for n in selected if n["country_code"] == "TW"]
+    assert len(tw_selected) == 2
+    assert selected[0]["country_code"] == "TW"
+
+
+def test_curated_fraud_cap_uses_combined_fraud_and_legacy_scamalytics():
+    pool = [
+        # 合计 fraud=60 超上限 45, 即使旧 scamalytics=10 也应被剔除
+        {"host": "bad-combined.opengw.net", "port": 443, "country_code": "JP", "residential": "residential", "purity": {"fraud": 60, "scamalytics": 10}, "quality": 6},
+        # 仅含旧 scamalytics=12 -> 兼容通过
+        {"host": "legacy-ok.opengw.net", "port": 443, "country_code": "JP", "residential": "residential", "purity": {"purity": 88, "scamalytics": 12}, "quality": 9},
+        # 新合计 fraud=15 (无 scamalytics) -> 通过
+        {"host": "new-ok.opengw.net", "port": 443, "country_code": "KR", "residential": "residential", "purity": {"purity": 85, "fraud": 15, "scamalytics": None}, "quality": 9},
+    ]
+    selected = output.select_curated_nodes(pool, max_per_country=10, max_total=10, max_fraud_score=45)
+    hosts = {n["host"] for n in selected}
+    assert hosts == {"legacy-ok.opengw.net", "new-ok.opengw.net"}
+
+
+def test_clash_export_static_landing_optional_dialer_proxy():
+    sample_nodes = [
+        {
+            "host": "jp01.opengw.net",
+            "port": 443,
+            "country": "Japan",
+            "country_code": "JP",
+            "residential": "residential",
+            "purity": {"fraud": 5, "purity": 95},
+            "quality": 10,
+            "worker_latency_ms": 2800,
+        },
+        {
+            "host": "kr01.opengw.net",
+            "port": 443,
+            "country": "Korea",
+            "country_code": "KR",
+            "residential": "residential",
+            "purity": {"fraud": 8, "purity": 92},
+            "quality": 9,
+            "worker_latency_ms": 3100,
+        },
+    ]
+    entries = output.format_node_entries(sample_nodes, ["104.17.149.220:443"])
+
+    # 1. 未设 STATIC_LANDING -> 不含 dialer-proxy、不含落地节点、不含中转组
+    cfg_plain = config.load_config(
+        env={
+            "CHECK_WORKER": "https://w.example/check?sstp=",
+            "EDT_DOMAIN": "edge.example.com",
+            "EDT_UUID": "11111111-2222-3333-4444-555555555555",
+        }
+    )
+    yaml_plain = clash_export.build_clash_yaml(entries, cfg_plain)
+    assert "dialer-proxy" not in yaml_plain
+    assert "固定落地" not in yaml_plain
+    assert "住宅中转" not in yaml_plain
+
+    # 2. 设置 STATIC_LANDING -> 追加落地节点 + dialer-proxy 指向已有中转组 + 原有 VLESS 节点保留
+    cfg_land = config.load_config(
+        env={
+            "CHECK_WORKER": "https://w.example/check?sstp=",
+            "EDT_DOMAIN": "edge.example.com",
+            "EDT_UUID": "11111111-2222-3333-4444-555555555555",
+            "STATIC_LANDING": "socks5://demo_user:demo_pass@landing.example.net:1080",
+            "STATIC_LANDING_NAME": "🔗 固定美区落地",
+        }
+    )
+    cfg_dict = clash_export.build_clash_config(entries, cfg_land)
+    vless_proxies = [p for p in cfg_dict["proxies"] if p["type"] == "vless"]
+    landing_proxies = [p for p in cfg_dict["proxies"] if p["name"] == "🔗 固定美区落地"]
+    assert len(vless_proxies) == 2
+    assert len(landing_proxies) == 1
+    assert landing_proxies[0]["type"] == "socks5"
+    assert landing_proxies[0]["server"] == "landing.example.net"
+    assert landing_proxies[0]["port"] == 1080
+    dialer = landing_proxies[0]["dialer-proxy"]
+    group_names = {g["name"] for g in cfg_dict["proxy-groups"]}
+    assert dialer in group_names
+    ai_group = next(g for g in cfg_dict["proxy-groups"] if g["name"] == "🤖 AI & Antigravity")
+    assert ai_group["proxies"][0] == "🔗 固定美区落地"
+
+    # 若本机装有 mihomo-smart, 用原生内核验证含 dialer-proxy 的 YAML 零错误
+    mihomo = "/Applications/Clash Party.app/Contents/Resources/sidecar/mihomo-smart"
+    if os.path.exists(mihomo):
+        with tempfile.TemporaryDirectory() as tmp:
+            yml_path = os.path.join(tmp, "clash_landing.yaml")
+            with open(yml_path, "w", encoding="utf-8") as fh:
+                fh.write(clash_export.build_clash_yaml(entries, cfg_land))
+            proc = subprocess.run([mihomo, "-t", "-d", tmp, "-f", yml_path], capture_output=True, text=True)
+            assert proc.returncode == 0, f"mihomo -t failed on static landing YAML: {proc.stdout} {proc.stderr}"
+
+
+def test_tw_counts_in_build_outputs_and_logs(caplog):
+    cfg = config.load_config(env={"CHECK_WORKER": "https://w.example/check?sstp="})
+    results = [
+        {"host": "tw1.opengw.net", "port": 443, "country": "Taiwan", "country_code": "TW", "success": True, "residential": "residential", "purity": {"fraud": 8, "purity": 92}, "quality": 9, "worker_latency_ms": 2200},
+        {"host": "tw2.opengw.net", "port": 443, "country": "Taiwan", "country_code": "TW", "success": True, "residential": "datacenter", "purity": {"fraud": 20, "purity": 80}, "quality": 7, "worker_latency_ms": 2400},
+        {"host": "tw3.opengw.net", "port": 443, "country": "Taiwan", "country_code": "TW", "success": False, "residential": "unknown"},
+        {"host": "jp1.opengw.net", "port": 443, "country": "Japan", "country_code": "JP", "success": True, "residential": "residential", "purity": {"fraud": 5, "purity": 95}, "quality": 10, "worker_latency_ms": 2600},
+    ]
+    with caplog.at_level(logging.INFO):
+        data = output.build_outputs(results, 4, 4, "test", cfg, raw_tw_count=3)
+    assert data["stats"]["tw_counts"] == {
+        "raw": 3,
+        "classified": 2,
+        "classified_residential": 1,
+        "curated": 2,
+    }
+    assert any("台湾(TW)节点统计" in rec.message for rec in caplog.records)

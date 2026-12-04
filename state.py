@@ -167,7 +167,14 @@ def fetch_previous_state(url: str, timeout: float, max_keep: int = 40) -> Previo
             continue
         purity = item.get("purity") if isinstance(item.get("purity"), dict) else None
         quality = item.get("quality")
-        if not purity or purity.get("scamalytics") is None or not isinstance(quality, (int, float)):
+        has_risk = bool(
+            purity
+            and (
+                isinstance(purity.get("fraud"), (int, float))
+                or isinstance(purity.get("scamalytics"), (int, float))
+            )
+        )
+        if not has_risk or not isinstance(quality, (int, float)):
             dropped += 1
             continue
         nodes.append(

@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterable
 
 import clash_export
+import purity
 from config import Config
 from logsetup import get
 
@@ -63,15 +64,25 @@ _REGION_PRIORITY = {
 _EXCLUDED_COUNTRIES = {"CN"}
 
 
+def _country_rank(code: str, prefer_countries: list[str] | None = None) -> tuple[int, int]:
+    """国家排序权重: PREFER_COUNTRIES 最优先 (如 TW,JP,KR), 其余按 _REGION_PRIORITY."""
+    cc = (code or "?").upper()
+    if prefer_countries:
+        prefs = [c.upper() for c in prefer_countries]
+        if cc in prefs:
+            return (0, prefs.index(cc))
+    return (1, _REGION_PRIORITY.get(cc, 50))
+
+
 def _node_sort_key(node: dict[str, Any]) -> tuple[Any, ...]:
     """01/02/03 编号与精选排序规则:
-    1. 欺诈分 F 越低越前 (无分排最后)
+    1. 欺诈分 F 越低越前 (优先多源合计 purity.fraud, 回退 purity.scamalytics; 无分排最后)
     2. 综合分 Q 越高越前 (Q10 > Q9 > ...)
     3. 解锁能力越强越前 (住宅 > 未知 > 机房)
     4. 实测延迟越低越前
     5. 同档细分 quality_100 降序 -> 带宽降序
     """
-    fraud = (node.get("purity") or {}).get("scamalytics")
+    fraud = purity.effective_fraud(node)
     has_fraud = isinstance(fraud, (int, float))
     quality = node.get("quality")
     has_q = isinstance(quality, (int, float))
@@ -98,19 +109,33 @@ def select_curated_nodes(
     max_per_country: int,
     max_total: int,
     max_fraud_score: int = 0,
+    *,
+    residential_only: bool = False,
+    prefer_countries: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """按单国上限 + 全局上限 + 欺诈分上限精选高质量节点 (保证地区多样性且不过载 Clash)."""
-    pool: list[dict[str, Any]] = []
+    """按家宽过滤 + 欺诈上限 + 偏好国优先 + 单国/总量轮转精选高质量节点."""
+    base_pool: list[dict[str, Any]] = []
     for node in available:
         cc = str(node.get("country_code") or "").upper()
         if cc in _EXCLUDED_COUNTRIES:
             continue
-        fraud = (node.get("purity") or {}).get("scamalytics")
+        if residential_only and node.get("residential") != "residential":
+            continue
+        base_pool.append(node)
+
+    if residential_only and not base_pool:
+        log.warning("RESIDENTIAL_ONLY=1 过滤后剩余 0 个住宅节点 (不回退塞入机房/未知节点)")
+        return []
+
+    pool: list[dict[str, Any]] = []
+    for node in base_pool:
+        fraud = purity.effective_fraud(node)
         if max_fraud_score > 0 and isinstance(fraud, (int, float)) and fraud > max_fraud_score:
             continue
         pool.append(node)
     if not pool:
-        pool = list(available)  # 保底不返回空
+        # 仅在欺诈过滤清空时回退到已过 RESIDENTIAL_ONLY 的 base_pool, 绝不误伤 RESIDENTIAL_ONLY
+        pool = list(base_pool)
 
     # 先按国家分组, 每国按综合质量排序并截断至 max_per_country
     by_code: dict[str, list[dict[str, Any]]] = {}
@@ -118,19 +143,23 @@ def select_curated_nodes(
         code = str(node.get("country_code") or "?").upper()
         by_code.setdefault(code, []).append(node)
 
-    per_country_capped: list[dict[str, Any]] = []
-    for code, nodes in by_code.items():
+    for nodes in by_code.values():
         nodes.sort(key=_node_sort_key)
+
+    ordered_codes = sorted(
+        by_code.keys(),
+        key=lambda c: (_country_rank(c, prefer_countries), _node_sort_key(by_code[c][0])),
+    )
+
+    per_country_capped: list[dict[str, Any]] = []
+    for code in ordered_codes:
+        nodes = by_code[code]
         cap = max_per_country if max_per_country > 0 else len(nodes)
         per_country_capped.extend(nodes[:cap])
 
-    # 若总量仍超过 max_total, 轮转每国最优节点确保小众高质国家 (如 SG/US/GB) 不被 JP/KR 挤掉
+    # 若总量仍超过 max_total, 按偏好国优先顺序轮转每国最优节点 (保证 TW 等偏好小国不被大池挤掉!)
     if max_total > 0 and len(per_country_capped) > max_total:
-        ordered_codes = sorted(
-            by_code.keys(),
-            key=lambda c: (_REGION_PRIORITY.get(c, 50), _node_sort_key(by_code[c][0])),
-        )
-        queues = {c: sorted(by_code[c], key=_node_sort_key)[: (max_per_country or len(by_code[c]))] for c in ordered_codes}
+        queues = {c: by_code[c][: (max_per_country or len(by_code[c]))] for c in ordered_codes}
         selected: list[dict[str, Any]] = []
         round_idx = 0
         while len(selected) < max_total:
@@ -159,6 +188,7 @@ def build_outputs(
     history_count: int = 0,
     node_stats: dict[str, Any] | None = None,
     blacklist_skipped: int = 0,
+    raw_tw_count: int | None = None,
 ) -> dict[str, Any]:
     """汇总检测结果, 按质量精简后生成 data.json 内容."""
     results_list = list(results)
@@ -168,6 +198,28 @@ def build_outputs(
         max_per_country=cfg.max_nodes_per_country,
         max_total=cfg.max_total_nodes,
         max_fraud_score=cfg.max_fraud_score,
+        residential_only=cfg.residential_only,
+        prefer_countries=cfg.prefer_countries,
+    )
+
+    tw_raw = (
+        int(raw_tw_count)
+        if raw_tw_count is not None
+        else sum(1 for item in results_list if str(item.get("country_code") or "").upper() == "TW")
+    )
+    tw_classified = sum(1 for item in all_available if str(item.get("country_code") or "").upper() == "TW")
+    tw_classified_resi = sum(
+        1
+        for item in all_available
+        if str(item.get("country_code") or "").upper() == "TW" and item.get("residential") == "residential"
+    )
+    tw_curated = sum(1 for item in curated if str(item.get("country_code") or "").upper() == "TW")
+    log.info(
+        "台湾(TW)节点统计: 原始=%d | 判定可用=%d (住宅=%d) | 精选输出=%d",
+        tw_raw,
+        tw_classified,
+        tw_classified_resi,
+        tw_curated,
     )
 
     countries: dict[str, dict[str, Any]] = {}
@@ -199,6 +251,12 @@ def build_outputs(
         "purity_avg": int(round(sum(scored_purity) / max(1, len(scored_purity)))) if scored_purity else 0,
         "latency_avg_ms": int(round(sum(scored_lat) / max(1, len(scored_lat)))) if scored_lat else 0,
         "speed_avg_mbps": round(sum(scored_spd) / max(1, len(scored_spd)), 1) if scored_spd else 0.0,
+        "tw_counts": {
+            "raw": tw_raw,
+            "classified": tw_classified,
+            "classified_residential": tw_classified_resi,
+            "curated": tw_curated,
+        },
     }
 
     by_country: dict[str, dict[str, Any]] = {}
@@ -233,7 +291,10 @@ def _pick_entry(edge_hosts: list[str], ports: list[int], index: int) -> str:
 
 
 def format_node_entries(
-    nodes: list[dict[str, Any]], edge_hosts: list[str], ports: list[int] | None = None
+    nodes: list[dict[str, Any]],
+    edge_hosts: list[str],
+    ports: list[int] | None = None,
+    prefer_countries: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """为精选节点生成统一命名与入口分配 (供 nodes.txt / nodes-lite.txt / clash.yaml 共享)."""
     if not edge_hosts:
@@ -241,7 +302,7 @@ def format_node_entries(
     ports = ports or [443]
     labels = dict(NETWORK_BUCKETS)
 
-    # 按国家优先度 + 节点体验分排序
+    # 按偏好国优先度 + 节点体验分排序
     grouped: dict[str, list[dict[str, Any]]] = {}
     for node in nodes:
         code = str(node.get("country_code") or "?").upper()
@@ -249,7 +310,7 @@ def format_node_entries(
 
     ordered_codes = sorted(
         grouped.keys(),
-        key=lambda c: (_REGION_PRIORITY.get(c, 50), -len(grouped[c]), c),
+        key=lambda c: (_country_rank(c, prefer_countries), -len(grouped[c]), c),
     )
 
     entries: list[dict[str, Any]] = []
@@ -265,7 +326,7 @@ def format_node_entries(
             entry = _pick_entry(edge_hosts, ports, idx)
             idx += 1
 
-            fraud = (node.get("purity") or {}).get("scamalytics")
+            fraud = purity.effective_fraud(node)
             fraud_suffix = f"-F{int(round(float(fraud)))}" if isinstance(fraud, (int, float)) else ""
             quality = node.get("quality")
             quality_suffix = f"-Q{int(round(float(quality)))}" if isinstance(quality, (int, float)) else ""
@@ -292,11 +353,12 @@ def build_nodes_text(
     edge_hosts: list[str],
     ports: list[int] | None = None,
     limit: int = 0,
+    prefer_countries: list[str] | None = None,
 ) -> str:
     """生成纯节点行: 每行 = 入口地址#国家-类别-序号-F欺诈-Q质量$sstp://vpn:vpn@host:port."""
     available = list(data.get("available") or [])
     if limit > 0 and len(available) > limit:
-        # 极速版 (nodes-lite.txt) 按国家轮转取每国最纯净节点, 兼顾精简与多国丰富度
+        # 极速版 (nodes-lite.txt) 按偏好国优先顺序轮转取每国最纯净节点, 兼顾精简与多国丰富度
         by_cc: dict[str, list[dict[str, Any]]] = {}
         for n in available:
             cc = str(n.get("country_code") or "?").upper()
@@ -305,7 +367,7 @@ def build_nodes_text(
             items.sort(key=_node_sort_key)
         ordered_ccs = sorted(
             by_cc.keys(),
-            key=lambda c: (_REGION_PRIORITY.get(c, 50), _node_sort_key(by_cc[c][0])),
+            key=lambda c: (_country_rank(c, prefer_countries), _node_sort_key(by_cc[c][0])),
         )
         picked: list[dict[str, Any]] = []
         r = 0
@@ -321,7 +383,7 @@ def build_nodes_text(
                 break
             r += 1
         available = picked
-    entries = format_node_entries(available, edge_hosts, ports)
+    entries = format_node_entries(available, edge_hosts, ports, prefer_countries=prefer_countries)
     return "\n".join(item["line"] for item in entries) + "\n"
 
 
@@ -360,17 +422,23 @@ def write_outputs(cfg: Config, data: dict[str, Any], edge_hosts: list[str]) -> l
 
     nodes_path = os.path.join(out_dir, "nodes.txt")
     with open(nodes_path, "w", encoding="utf-8") as handle:
-        handle.write(build_nodes_text(data, edge_hosts, cfg.edge_ports))
+        handle.write(build_nodes_text(data, edge_hosts, cfg.edge_ports, prefer_countries=cfg.prefer_countries))
     written.append(nodes_path)
 
     lite_path = os.path.join(out_dir, "nodes-lite.txt")
     with open(lite_path, "w", encoding="utf-8") as handle:
-        handle.write(build_nodes_text(data, edge_hosts, cfg.edge_ports, limit=cfg.lite_total_nodes))
+        handle.write(
+            build_nodes_text(
+                data, edge_hosts, cfg.edge_ports, limit=cfg.lite_total_nodes, prefer_countries=cfg.prefer_countries
+            )
+        )
     written.append(lite_path)
 
     # 若配置了 EDT_DOMAIN + EDT_UUID (通过 Actions Secrets), 直接生成轻量原生 Mihomo/Clash 订阅!
     if cfg.edt_domain and cfg.edt_uuid:
-        entries = format_node_entries(list(data.get("available") or []), edge_hosts, cfg.edge_ports)
+        entries = format_node_entries(
+            list(data.get("available") or []), edge_hosts, cfg.edge_ports, prefer_countries=cfg.prefer_countries
+        )
         clash_path = os.path.join(out_dir, "clash.yaml")
         with open(clash_path, "w", encoding="utf-8") as handle:
             handle.write(clash_export.build_clash_yaml(entries, cfg))

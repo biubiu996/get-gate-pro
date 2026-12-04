@@ -69,6 +69,14 @@ class Config:
     lite_total_nodes: int = 30
     history_max_keep: int = 60
 
+    # 家宽/地区偏好与多源纯净度免费接口配置
+    residential_only: bool = False
+    prefer_countries: list[str] = field(default_factory=lambda: ["TW", "JP", "KR"])
+    ipinfo_token: str = field(default="", repr=False)
+    ipapi_is_key: str = field(default="", repr=False)
+    ip_api_rpm: float = 30.0
+    rdns_timeout: float = 1.5
+
     # 优选入口校验与精简
     optimal_apis: list[str] = field(default_factory=list)
     optimal_api_timeout: float = 12.0
@@ -87,6 +95,14 @@ class Config:
     edt_uuid: str = field(default="", repr=False)
     edt_ws_path: str = "/"
     custom_direct_domains: list[str] = field(default_factory=list)
+
+    # 可选: Mihomo dialer-proxy 固定落地 (仅从环境变量读取, 绝不硬编码)
+    static_landing: str = field(default="", repr=False)
+    static_landing_type: str = "socks5"
+    static_landing_name: str = "🔗 固定落地"
+    static_landing_user: str = field(default="", repr=False)
+    static_landing_password: str = field(default="", repr=False)
+    static_landing_cipher: str = "aes-256-gcm"
 
     secret_key: str = field(default="", repr=False)
     site_url: str = DEFAULT_SITE_URL
@@ -208,6 +224,12 @@ def load_config(env: Mapping[str, str] | None = None, repo_dir: str | None = Non
         f"{site_url}/{(secret_key + '/') if secret_key else ''}data.json"
     )
 
+    prefer_raw = env.get("PREFER_COUNTRIES")
+    if prefer_raw is None:
+        prefer_countries = ["TW", "JP", "KR"]
+    else:
+        prefer_countries = [c.upper() for c in split_list(prefer_raw)]
+
     return Config(
         repo_dir=repo_dir,
         public_dir=_env_value(env, "PUBLIC_DIR") or os.path.join(repo_dir, "public"),
@@ -247,6 +269,12 @@ def load_config(env: Mapping[str, str] | None = None, repo_dir: str | None = Non
         max_total_nodes=max(0, int(_env_value(env, "MAX_TOTAL_NODES", "60"))),
         lite_total_nodes=max(1, int(_env_value(env, "LITE_TOTAL_NODES", "30"))),
         history_max_keep=max(0, int(_env_value(env, "HISTORY_MAX_KEEP", "60"))),
+        residential_only=_parse_bool(_env_value(env, "RESIDENTIAL_ONLY", "0"), False),
+        prefer_countries=prefer_countries,
+        ipinfo_token=_env_value(env, "IPINFO_TOKEN"),
+        ipapi_is_key=_env_value(env, "IPAPI_IS_KEY"),
+        ip_api_rpm=max(1.0, min(45.0, float(_env_value(env, "IP_API_RPM", "30")))),
+        rdns_timeout=max(0.3, min(5.0, float(_env_value(env, "RDNS_TIMEOUT", "1.5")))),
         optimal_apis=optimal_apis,
         optimal_api_timeout=float(_env_value(env, "OPTIMAL_API_TIMEOUT", "12")),
         edge_probe=_parse_bool(_env_value(env, "EDGE_PROBE", "1"), True),
@@ -261,6 +289,12 @@ def load_config(env: Mapping[str, str] | None = None, repo_dir: str | None = Non
         edt_uuid=_env_value(env, "EDT_UUID"),
         edt_ws_path=_env_value(env, "EDT_WS_PATH", "/") or "/",
         custom_direct_domains=split_list(_env_value(env, "CUSTOM_DIRECT_DOMAINS")),
+        static_landing=_env_value(env, "STATIC_LANDING"),
+        static_landing_type=_env_value(env, "STATIC_LANDING_TYPE", "socks5").lower() or "socks5",
+        static_landing_name=_env_value(env, "STATIC_LANDING_NAME", "🔗 固定落地") or "🔗 固定落地",
+        static_landing_user=_env_value(env, "STATIC_LANDING_USER"),
+        static_landing_password=_env_value(env, "STATIC_LANDING_PASSWORD"),
+        static_landing_cipher=_env_value(env, "STATIC_LANDING_CIPHER", "aes-256-gcm") or "aes-256-gcm",
         secret_key=secret_key,
         site_url=site_url,
         nodes_url=nodes_url,

@@ -68,14 +68,21 @@ CHECK_WORKER="https://your-worker.workers.dev/check?sstp=vpn:vpn@" uv run python
 | `CHECK_SAMPLES` | `2` | Worker 全链采样次数（取中位数并计算抖动 `jitter_ms`） |
 | `CHECK_TIMEOUT` | `18` | 单次 Worker 超时秒数（快速淘汰慢节点） |
 | `MIN_SPEED_MBPS` | `15` | 预筛最低带宽门槛（Mbps） |
-| `MAX_WORKER_LATENCY_MS` | `1800` | 真实全链 Worker 延迟上限（ms） |
-| `MAX_JITTER_MS` | `600` | 采样抖动上限（ms） |
+| `MAX_WORKER_LATENCY_MS` | `5600` | 真实全链 Worker 延迟上限（ms，兼容日韩/东南亚跨洋全链耗时） |
+| `MAX_JITTER_MS` | `1200` | 采样抖动上限（ms） |
 | `MAX_SESSIONS` | `80` | 节点并发人数上限 |
 | `MIN_UPTIME_MINUTES` | `30` | 节点最小稳定在线时长（分钟） |
-| `MAX_FRAUD_SCORE` | `75` | Scamalytics 欺诈分上限 |
-| `MAX_NODES_PER_COUNTRY` | `8` | 单国家最大输出节点数 |
-| `MAX_TOTAL_NODES` | `40` | `nodes.txt` 总节点上限 |
-| `LITE_TOTAL_NODES` | `15` | `nodes-lite.txt` 极速版总节点上限 |
+| `MAX_FRAUD_SCORE` | `45` | 多源综合欺诈分上限（`purity.fraud`，兼容旧 `scamalytics`） |
+| `MAX_NODES_PER_COUNTRY` | `10` | 单国家最大输出节点数 |
+| `MAX_TOTAL_NODES` | `60` | `nodes.txt` 总节点上限 |
+| `LITE_TOTAL_NODES` | `30` | `nodes-lite.txt` 极速版总节点上限 |
+| `RESIDENTIAL_ONLY` | `0` | 设为 `1` 时仅保留经 ASN/rDNS/多源确认的真住宅家宽（空时不回退塞机房） |
+| `PREFER_COUNTRIES` | `TW,JP,KR` | 偏好国家优先级（复检与精选轮转最先保留，防止小池偏好国被挤掉） |
+| `IPINFO_TOKEN` | 空（可选） | 免费档 ipinfo.io Token（留空自动跳过，绝不抓取非公开接口） |
+| `IPAPI_IS_KEY` | 空（可选） | ipapi.is 可选 Key（留空自动走免费每日额度，遇 402/429 自动跳过） |
+| `STATIC_LANDING` | 空（可选） | Clash 导出可选固定落地（如 `socks5://user:pass@host:port`），通过 `dialer-proxy` 挂在住宅中转后 |
+| `STATIC_LANDING_TYPE` | `socks5` | 固定落地简写 `host:port` 时的协议类型（`socks5`/`http`/`ss`/`trojan`） |
+| `STATIC_LANDING_NAME` | `🔗 固定落地` | 固定落地在 Clash 里的节点名称 |
 | `EDGE_PROBE` | `1` | 开启真 Cloudflare CIDR 校验与 TCP/TLS 443 测活 |
 | `MAX_EDGE_HOSTS` | `12` | 仅保留最快的 Top N 优选入口 |
 | `SSTP_RESCUE` | `0` | 禁止空握手复活 Worker 失败僵尸节点 |

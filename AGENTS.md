@@ -14,9 +14,9 @@ Automated VPN Gate SSTP node collector, verifier, Cloudflare Anycast edge valida
   - Direct mode (`CHECK_WORKER` / Secret `DOMAIN`): concurrent multi-sample Cloudflare Worker full-tunnel SSTP checks.
   - Hybrid upstream mode (`UPSTREAM_DATA_URL`): strips `sstp_probe`-only zombies, restores real `worker_latency_ms`, balances candidates round-robin across countries, and runs live 2-sample TLS + `SSTP_DUPLEX_POST` liveness checks.
 - `edge.py`: Merges `edge_hosts.txt` + `optimal_apis.txt`, validates real Cloudflare Anycast IPv4 CIDRs (rejecting Akamai/non-CF/private IPs), TCP+TLS probes endpoints, selects top fast edges.
-- `purity.py`: Queries Scamalytics fraud score (reusing cached history/upstream scores) and computes `quality_100` / `quality` (`Q0–Q10`).
-- `output.py`: Applies strict `F -> Q -> unlock -> latency` ranking, round-robin multi-country curation, and writes `data.json`, `index.html`, `nodes.txt`, `nodes-lite.txt`, and optional `clash.yaml`.
-- `clash_export.py` & `clash/edgetunnel-lite-override.js`: Native lightweight Mihomo/Clash YAML builder and client override script (`.mrs` binary rulesets, no `load-balance` storms, AI/streaming region isolation).
+- `purity.py`: Zero-cost multi-source IP purity aggregator (`ip-api.com` rate-limited/batch, `ipapi.is` with 402/429 circuit-breaker, optional free `ipinfo.io`, `Scamalytics`, `rDNS`) outputting `schema: 2` (`purity`, `fraud`, `scamalytics`, `sources`) + `quality_100` / `quality` (`Q0–Q10`), and re-classifying nodes with multi-source evidence.
+- `output.py`: Applies `RESIDENTIAL_ONLY`, `PREFER_COUNTRIES` (`TW,JP,KR`), strict `F -> Q -> unlock -> latency` ranking, round-robin multi-country curation, Taiwan (`TW`) count logging/stats (`stats.tw_counts`), and writes `data.json`, `index.html`, `nodes.txt`, `nodes-lite.txt`, and optional `clash.yaml`.
+- `clash_export.py` & `clash/edgetunnel-lite-override.js`: Native lightweight Mihomo/Clash YAML builder (including optional `STATIC_LANDING` via Mihomo `dialer-proxy` chained behind residential transit) and client override script (`.mrs` binary rulesets, no `load-balance` storms, AI/streaming region isolation).
 - `state.py`: Previous-run state loader, failure tracking, and blacklist handling (`blacklist.txt`).
 - `.github/workflows/check.yml`: Hourly + manual (`workflow_dispatch`) CI & GitHub Pages deployment workflow using `uv`.
 - `tests/test_pipeline.py`: Unit tests + native `mihomo` config validation (when `mihomo-smart` is available locally).
@@ -53,7 +53,12 @@ Never write test artifacts into the repository working tree (use a temporary dir
 ### 3.1 Node Naming, `F` / `Q` Definitions, and `01/02/03` Sorting
 - **Line format**: `<edge_ip_or_host>:<port>#<国家>-<类型>-<序号>-F<欺诈分>-Q<综合分>$sstp://vpn:vpn@<host>:<port>`
   - Example: `172.67.67.89:443#日本-住宅-01-F0-Q10$sstp://vpn:vpn@vpn123456.opengw.net:443`
-- **`F` (Fraud Score)**: Scamalytics fraud score (`0–100`, **lower is cleaner**; `F0` is cleanest). Default hard cap: `MAX_FRAUD_SCORE=45`.
+- **`F` (Fraud Score)**: Multi-source combined fraud score `purity.fraud` (`0–100`, **lower is cleaner**; falls back to legacy `purity.scamalytics` when `fraud` is absent). Default hard cap: `MAX_FRAUD_SCORE=45`.
+- **Strict Residential Classification (`checker.classify_network`)**:
+  - Order: `BAD_ASNS` -> `>=2` sources flagging hosting/proxy/datacenter -> `public-vpn*` -> research/academic/cloud rDNS -> `RESI_ASNS` (TW/JP/KR/US/EU ISPs, incl. HiNet AS3462 / `Data Communication Business Group`) -> residential rDNS (`dynamic-ip.hinet.net`, etc.) -> org keywords (DC before residential) -> single DC flag -> `unknown`.
+  - **NEVER** classify `^vpn\d{5,}` hostnames or a single `is_datacenter=False` as `residential`.
+  - `RESIDENTIAL_ONLY=1` drops all non-`residential` nodes without falling back to datacenter/unknown nodes.
+  - `PREFER_COUNTRIES` (default `TW,JP,KR`) gets first priority in both `checker.check_from_upstream()` and `output.select_curated_nodes()`.
 - **`Q` (Quality Score)**: Composite quality (`0–10`, **higher is better**):
   - Core formula: `0.45 * risk + 0.25 * type + 0.15 * latency + 0.15 * unlock_potential` (`residential` scores 10 for type & unlock; `datacenter` scores 4 & 1).
   - If live `speed_mbps > 0` is present, gently blend `15%` speed/load score (`0.85 * core + 0.15 * speed_load`). **Never penalize missing speed metadata** — clean `F0` residential nodes must score `Q9–Q10`.

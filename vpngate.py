@@ -48,6 +48,11 @@ def main() -> None:
 
     sstp_nodes = sources.to_sstp_nodes(rows)
     sstp_count = len(sstp_nodes)
+    raw_tw_count = sum(
+        1 for row in rows if str(row.get("CountryShort") or row.get("country_code") or "").strip().upper() == "TW"
+    )
+    sstp_tw_count = sum(1 for n in sstp_nodes if str(n.get("country_code") or "").upper() == "TW")
+    gate_log.info("台湾(TW)节点统计 [原始源]: 原始 %d | SSTP %d", raw_tw_count, sstp_tw_count)
     if sstp_count == 0:
         raise FatalError(
             f"从 {raw_count} 个原始节点中没有解析出任何 SSTP(TCP) 节点 — 数据格式可能已变化, 需要人工适配"
@@ -111,6 +116,13 @@ def main() -> None:
     success = [item for item in results if item.get("success")]
     failed = [item for item in results if not item.get("success")]
     worker_errors = [item for item in failed if item.get("worker_error")]
+    tw_classified = sum(1 for item in success if str(item.get("country_code") or "").upper() == "TW")
+    tw_classified_resi = sum(
+        1
+        for item in success
+        if str(item.get("country_code") or "").upper() == "TW" and item.get("residential") == "residential"
+    )
+    gate_log.info("台湾(TW)节点统计 [判定后]: 可用 %d (住宅 %d)", tw_classified, tw_classified_resi)
 
     worker_log.info("通过全链实测与可用性门控: %d | 淘汰/失败: %d%s | 耗时: %.1fs",
                     len(success),
@@ -122,8 +134,19 @@ def main() -> None:
         raise FatalError("本次没有任何满足质量门槛的可用节点 — 不生成空结果, 保留上次产物")
 
     data = output.build_outputs(
-        results, raw_count, sstp_count, source, cfg, len(history), node_stats, blacklist_skipped
+        results,
+        raw_count,
+        sstp_count,
+        source,
+        cfg,
+        len(history),
+        node_stats,
+        blacklist_skipped,
+        raw_tw_count=raw_tw_count,
     )
+    if data["stats"]["success"] == 0:
+        raise FatalError("精选过滤后剩余 0 个节点 (请检查 RESIDENTIAL_ONLY 或质量门槛) — 不生成空结果, 保留上次产物")
+    gate_log.info("台湾(TW)节点统计 [精选后]: %d", data["stats"]["tw_counts"]["curated"])
     logsetup.get("RESULT").info(
         "全链可用 %d -> 精选输出 %d 个精品节点 (%d 个国家, 均延迟 %dms, 均带宽 %.1fMbps)",
         data["stats"]["success_raw"],
@@ -139,7 +162,8 @@ def main() -> None:
         logsetup.get("WEBSITE").info("生成 %s", relative)
 
     logsetup.get("USAGE").info(
-        "edgetunnel 自动轮换 (标准 40 节点): %s",
+        "edgetunnel 自动轮换 (标准 %d 节点): %s",
+        cfg.max_total_nodes,
         mask_secret(cfg.nodes_url, cfg.secret_key),
     )
     logsetup.get("USAGE").info(

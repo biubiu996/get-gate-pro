@@ -27,22 +27,99 @@ from logsetup import get
 
 log = get("CLOUDFLARE WORKER")
 
+# 确认的住宅/接入网 ASN (仅数字, 比较前剥离 AS 前缀)
+RESI_ASNS: frozenset[int] = frozenset({
+    # 台湾 (HiNet/中华电信、SeedNet、远传、台固、台湾大哥大、亚太、凯擘等)
+    3462, 4780, 9674, 9924, 131627, 17421, 17709, 18182, 4782,
+    # 日本 (KDDI、NTT/OCN、Docomo、SoftBank、IIJ、So-net、BIGLOBE、J:COM、Nifty)
+    2516, 4713, 9605, 17676, 17511, 2527, 2518, 17670, 4718,
+    # 韩国 (KT、SK Broadband、LG Uplus/DACOM、SK Telecom、LG Powercomm)
+    4766, 9318, 3786, 9644, 17858,
+    # 北美/欧洲主流家宽补充
+    7922, 701, 7018, 20115, 3320, 12322, 2856,
+})
+
+# 明确机房 / 云厂商 / 研究学术网 / 广播网 ASN (直接判 datacenter, 绝不标住宅)
+BAD_ASNS: frozenset[int] = frozenset({
+    13335,   # Cloudflare
+    9009,    # M247
+    6939,    # Hurricane Electric
+    1659,    # TANet (台湾学术网)
+    2500,    # WIDE Project (日本研究网)
+    2907,    # SINET (日本学术网)
+    16509,   # AWS
+    14618,   # AWS
+    15169,   # Google
+    396982,  # Google Cloud
+    8075,    # Microsoft Azure
+    14061,   # DigitalOcean
+    16276,   # OVH
+    24940,   # Hetzner
+    20473,   # Choopa / Vultr
+    63949,   # Akamai / Linode
+    45102,   # Alibaba Cloud
+    132203,  # Tencent Cloud
+    31898,   # Oracle Cloud
+    51167,   # Contabo
+    60781,   # LeaseWeb
+    212238,  # Datacamp
+    174,     # Cogent
+    54113,   # Fastly
+})
+
 DATA_CENTER_ORG_KEYWORDS = [
     "GOOGLE", "AMAZON", "AWS", "MICROSOFT", "OVH", "HETZNER", "DIGITALOCEAN",
     "AKAMAI", "CLOUDFLARE", "FASTLY", "RACKSPACE", "EQUINIX", "LINODE", "VULTR",
     "HURRICANE", "TENCENT", "ALIBABA", "ALIYUN", "LEASEWEB", "LEASWEB",
     "CHOOPA", "CONTABO", "ORACLE", "IBM", "M247", "DATACAMP", "COGENT",
+    "COLOCROSSING", "TANET", "SINET", "WIDE PROJECT", "SOFTETHER",
+    "UNIVERSITY", "ACADEMIC", "RESEARCH", "HOSTING", "DATACENTER", "DATA CENTER",
 ]
 
 RESIDENTIAL_ORG_KEYWORDS = [
+    # 台湾运营商 (HiNet 正式 org 常为 Data Communication Business Group)
+    "DATA COMMUNICATION BUSINESS GROUP", "CHUNGHWA TELECOM", "CHUNGHWA",
+    "HINET", "SEEDNET", "DIGITAL UNITED", "FAR EASTONE", "FAREASTONE",
+    "TAIWAN MOBILE", "TAIWAN FIXED", "TAIWAN BROADBAND", "KBRO",
+    "ASIA PACIFIC TELECOM", "SO-NET TAIWAN",
+    # 日本运营商
     "NTT EAST", "NTT WEST", "NTT COMMUNICATIONS", "NTT BROADBAND", "KDDI", "DOCOMO",
     "SOFTBANK", "AU COMMUNICATIONS", "J:COM", "JCOM", "OCN", "BIGLOBE", "SO-NET",
-    "IIJ", "SEIKO", "CLEVER-NET", "KT CORPORATION", "SK BROADBAND", "LG DACOM",
-    "LG POWERCOMM", "LG UPLUS", "AT&T", "COMCAST", "XFINITY", "VERIZON",
+    "IIJ", "SEIKO", "CLEVER-NET", "NIFTY",
+    # 韩国运营商
+    "KT CORPORATION", "KOREA TELECOM", "SK BROADBAND", "SK TELECOM",
+    "LG DACOM", "LG POWERCOMM", "LG UPLUS",
+    # 北美/欧/东南亚家宽
+    "AT&T", "COMCAST", "XFINITY", "VERIZON", "CHARTER", "SPECTRUM",
     "TELUS", "ROGERS", "BELL CANADA", "VODAFONE", "ORANGE", "DEUTSCHE TELEKOM",
     "BREEZE", "TIM S.P.A", "LIBERO", "FASTWEB", "FREE FRANCE", "BT OPEN",
-    "CHUNGHWA", "TRUE INTERNET", "AIS FIBRE", "3BB", "VNPT", "VIETTEL", "FPT",
+    "TRUE INTERNET", "AIS FIBRE", "3BB", "VNPT", "VIETTEL", "FPT",
 ]
+
+_ASN_RE = re.compile(r"(?:AS)?(\d{1,10})", re.I)
+
+_RESI_RDNS_PATTERNS = (
+    re.compile(r"(?:^|\.)dynamic-ip\.hinet\.net$", re.I),
+    re.compile(r"(?:^|\.)(?:dynamic|adsl|fttb|xdsl|ppp|dhcp)[^.]*\.hinet\.net$", re.I),
+    re.compile(r"(?:^|\.)seed\.net\.tw$", re.I),
+    re.compile(r"(?:^|\.)tfn\.net\.tw$", re.I),
+    re.compile(r"(?:^|\.)(?:ocn|bbtec|home|dion|so-net|biglobe|plala)\.ne\.jp$", re.I),
+    re.compile(r"(?:^|\.)(?:kornet|hananet|dacom)\.net$", re.I),
+    re.compile(r"(?:^|\.)(?:comcast\.net|res\.rr\.com|fios\.verizon\.net)$", re.I),
+)
+
+_BAD_RDNS_PATTERNS = (
+    re.compile(r"(?:^|\.)rev\.sbg\.ac\.at$", re.I),
+    re.compile(r"(?:^|\.)(?:ac\.jp|ac\.kr|ac\.at|ac\.uk|edu\.tw|edu)$", re.I),
+    re.compile(r"(?:^|\.)(?:softether|vpngate)\.", re.I),
+    re.compile(
+        r"(?:^|\.)(?:amazonaws\.com|googleusercontent\.com|vultrusercontent\.com|"
+        r"linodeusercontent\.com|digitaloceanspaces\.com|ovh\.net|your-server\.de)$",
+        re.I,
+    ),
+)
+
+_RDNS_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="rdns")
 
 RESULT_DEFAULTS: dict[str, Any] = {
     "protocol": "sstp",
@@ -78,46 +155,168 @@ def _org_matches(org: str, keywords: Iterable[str]) -> bool:
     return False
 
 
-def classify_network(host: str, exit_org: str | None, is_datacenter: bool | None = None) -> str:
-    """判定出口网络类型: datacenter / residential / unknown."""
-    if is_datacenter is True:
+def parse_asn(raw: Any) -> int | None:
+    """提取数字 ASN (支持 3462 / 'AS3462' / 'AS3462 Data Communication Business Group')."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw > 0 else None
+    text = str(raw).strip()
+    if not text:
+        return None
+    matched = _ASN_RE.match(text)
+    if not matched:
+        return None
+    num = int(matched.group(1))
+    return num if num > 0 else None
+
+
+def lookup_rdns(ip: str, timeout: float = 1.5) -> str | None:
+    """短超时反向 DNS (PTR) 查询, 失败或超时静默返回 None."""
+    ip = (ip or "").strip()
+    if not ip:
+        return None
+    future = _RDNS_POOL.submit(socket.gethostbyaddr, ip)
+    try:
+        host, _, _ = future.result(timeout=timeout)
+        return str(host).strip().rstrip(".").lower() or None
+    except Exception:
+        return None
+
+
+def _count_dc_votes(is_datacenter: bool | None, flags: dict[str, Any] | None) -> int:
+    """统计有多少个独立数据源将节点标为 hosting / proxy / datacenter."""
+    votes = 0
+    has_worker_flag = False
+    if isinstance(flags, dict):
+        if isinstance(flags.get("dc_votes"), int):
+            return int(flags["dc_votes"])
+        for src_name, detail in flags.items():
+            if not isinstance(detail, dict):
+                continue
+            if src_name == "worker":
+                has_worker_flag = True
+            if any(
+                detail.get(k) is True
+                for k in ("hosting", "datacenter", "is_datacenter", "proxy", "is_proxy", "vpn", "is_vpn")
+            ):
+                votes += 1
+            elif str(detail.get("type") or "").lower() in ("hosting", "datacenter", "education"):
+                votes += 1
+    if is_datacenter is True and not has_worker_flag:
+        votes += 1
+    return votes
+
+
+def classify_network(
+    host: str,
+    exit_org: str | None = None,
+    is_datacenter: bool | None = None,
+    *,
+    asn: Any = None,
+    rdns: str | None = None,
+    flags: dict[str, Any] | None = None,
+) -> str:
+    """按严格多信号优先级判定出口网络类型: datacenter / residential / unknown.
+
+    判定顺序:
+      1. ASN 命中 BAD_ASNS -> datacenter
+      2. >=2 个独立免费源标 hosting/proxy/datacenter -> datacenter (覆盖 ISP 名称)
+      3. host 为 public-vpn* -> datacenter
+      4. rDNS 命中研究/学术/云主机模式 -> datacenter
+      5. ASN 命中 RESI_ASNS -> residential
+      6. rDNS 命中 HiNet/主流家宽动态域名模式 -> residential
+      7. org/isp 关键词匹配 (机房关键词优先于住宅关键词)
+      8. 单个 is_datacenter=True -> datacenter; 单个 is_datacenter=False 仅为弱信号不得单独判住宅
+      9. 不再将 vpn12345/vpnv* 主机名一律当家宽 -> 其余返回 unknown
+    """
+    asn_num = parse_asn(asn)
+    if asn_num is None and isinstance(flags, dict):
+        for detail in flags.values():
+            if isinstance(detail, dict):
+                asn_num = parse_asn(detail.get("asn") or detail.get("as"))
+                if asn_num is not None:
+                    break
+
+    # 1. 黑名单 ASN (云厂商/学术研究网/广播网)
+    if asn_num is not None and asn_num in BAD_ASNS:
         return "datacenter"
-    if is_datacenter is False:
+
+    # 2. 多源一致标为 hosting/proxy/datacenter (即使 org 看起来像 ISP 也以多源一致为准)
+    dc_votes = _count_dc_votes(is_datacenter, flags)
+    if dc_votes >= 2:
+        return "datacenter"
+
+    # 3. VPN Gate public-vpn* 公共中继一律视为机房
+    host_l = (host or "").strip().lower()
+    if host_l.startswith("public-vpn"):
+        return "datacenter"
+
+    # 4. rDNS 命中学术研究网 / 云主机模式
+    rdns_l = (rdns or "").strip().rstrip(".").lower()
+    if rdns_l and any(pat.search(rdns_l) for pat in _BAD_RDNS_PATTERNS):
+        return "datacenter"
+
+    # 5. 白名单家宽 ASN
+    if asn_num is not None and asn_num in RESI_ASNS:
         return "residential"
-    org = (exit_org or "").upper()
-    if org:
-        if _org_matches(org, DATA_CENTER_ORG_KEYWORDS):
+
+    # 6. rDNS 命中 HiNet / 主流家宽动态域名模式
+    if rdns_l and any(pat.search(rdns_l) for pat in _RESI_RDNS_PATTERNS):
+        return "residential"
+
+    # 7. org / isp 关键词补充信号 (机房/研究网关键词优先)
+    org_candidates: list[str] = []
+    if exit_org:
+        org_candidates.append(str(exit_org))
+    if isinstance(flags, dict):
+        for detail in flags.values():
+            if isinstance(detail, dict):
+                for key in ("org", "isp", "asname", "company"):
+                    val = detail.get(key)
+                    if val:
+                        org_candidates.append(str(val))
+    combined_org = " | ".join(org_candidates).upper()
+    if combined_org:
+        if _org_matches(combined_org, DATA_CENTER_ORG_KEYWORDS):
             return "datacenter"
-        if _org_matches(org, RESIDENTIAL_ORG_KEYWORDS):
+        if _org_matches(combined_org, RESIDENTIAL_ORG_KEYWORDS):
             return "residential"
-    host = host.lower()
-    if host.startswith("public-vpn"):
+
+    # 8. 单源 is_datacenter=True 仍判 datacenter; 单源 is_datacenter=False 仅为弱信号不升住宅
+    if dc_votes == 1:
         return "datacenter"
-    if re.match(r"^vpn\d{5,}", host) or re.match(r"^vpnv\d+", host):
-        return "residential"
+
+    # 9. 不再把 vpn12345 / vpnv* 当作住宅依据
     return "unknown"
 
 
 def _apply_exit(out: dict[str, Any], payload: dict[str, Any]) -> None:
-    """把 Worker 返回的出口信息写入结果字典."""
+    """把 Worker 返回的出口信息写入结果字典并基于 ASN/org 做初步网络类型判定."""
     exit_info = payload.get("exit") or {}
     if not exit_info:
         out["residential"] = classify_network(out["host"], None, None)
         return
-    asn = exit_info.get("asn") or {}
-    org = asn.get("org") or asn.get("name") or ""
+    asn_info = exit_info.get("asn") or {}
+    asn_val = asn_info.get("asn") if isinstance(asn_info, dict) else asn_info
+    org = (asn_info.get("org") or asn_info.get("name") or "") if isinstance(asn_info, dict) else ""
     out["exit"] = {
         "ip": exit_info.get("ip"),
         "country": exit_info.get("country"),
         "country_code": exit_info.get("country_code"),
         "city": exit_info.get("city"),
         "continent": exit_info.get("continent"),
-        "asn": asn.get("asn"),
+        "asn": asn_val,
         "org": org,
-        "type": asn.get("type"),
+        "type": asn_info.get("type") if isinstance(asn_info, dict) else None,
         "is_datacenter": exit_info.get("is_datacenter"),
     }
-    out["residential"] = classify_network(out["host"], org, exit_info.get("is_datacenter"))
+    out["residential"] = classify_network(
+        out["host"],
+        org,
+        exit_info.get("is_datacenter"),
+        asn=asn_val,
+    )
 
 
 def check_one(node: dict[str, Any], session: requests.Session, cfg: Config) -> dict[str, Any]:
@@ -249,7 +448,14 @@ def apply_probe_results(results: list[dict[str, Any]], cfg: Config) -> int:
         item["error"] = None
         item["verified_by"] = "sstp_probe"
         if item.get("residential") in (None, "unknown"):
-            item["residential"] = classify_network(item["host"], None)
+            exit_info = item.get("exit") if isinstance(item.get("exit"), dict) else {}
+            item["residential"] = classify_network(
+                item["host"],
+                exit_info.get("org"),
+                exit_info.get("is_datacenter"),
+                asn=exit_info.get("asn"),
+                rdns=exit_info.get("rdns"),
+            )
         rescued += 1
     return rescued
 
@@ -363,6 +569,15 @@ def check_from_upstream(
         rec["port"] = port
         rec["worker_latency_ms"] = int(round(float(real_wlat))) if isinstance(real_wlat, (int, float)) else None
         rec["latency_ms"] = rec["worker_latency_ms"]
+        # 用新版 ASN/关键词/严格规则重新做初步判定 (避免沿用旧上游把 vpn12345 盲标住宅)
+        exit_info = rec.get("exit") if isinstance(rec.get("exit"), dict) else {}
+        rec["residential"] = classify_network(
+            host,
+            exit_info.get("org"),
+            exit_info.get("is_datacenter"),
+            asn=exit_info.get("asn"),
+            rdns=exit_info.get("rdns"),
+        )
 
         # 合并实时 VPN Gate 带宽 / 在线人数 / 在线时长元数据
         key = f"{host}:{port}"
@@ -396,13 +611,16 @@ def check_from_upstream(
         by_cc.setdefault(cc, []).append(n)
 
     def _cand_key(n: dict[str, Any]) -> tuple[Any, ...]:
-        fraud = (n.get("purity") or {}).get("scamalytics")
+        pur = n.get("purity") or {}
+        fraud = pur.get("fraud")
+        if not isinstance(fraud, (int, float)):
+            fraud = pur.get("scamalytics")
         has_f = isinstance(fraud, (int, float))
         q = n.get("quality")
         has_q = isinstance(q, (int, float))
         return (
             0 if has_f else 1,
-            int(fraud) if has_f else 100,
+            int(round(float(fraud))) if has_f else 100,
             0 if has_q else 1,
             -(int(round(float(q))) if has_q else -1),
             0 if n.get("residential") == "residential" else 1,
@@ -412,7 +630,16 @@ def check_from_upstream(
     for items in by_cc.values():
         items.sort(key=_cand_key)
 
-    ordered_ccs = sorted(by_cc.keys(), key=lambda c: (len(by_cc[c]), _cand_key(by_cc[c][0])))
+    prefer_rank = {c.upper(): idx for idx, c in enumerate(cfg.prefer_countries or [])}
+    ordered_ccs = sorted(
+        by_cc.keys(),
+        key=lambda c: (
+            0 if c in prefer_rank else 1,
+            prefer_rank.get(c, 999),
+            len(by_cc[c]),
+            _cand_key(by_cc[c][0]),
+        ),
+    )
     balanced: list[dict[str, Any]] = []
     limit = cfg.max_check_nodes if cfg.max_check_nodes > 0 else len(candidates)
     round_idx = 0

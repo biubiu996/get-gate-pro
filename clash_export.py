@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlparse
 
 from config import Config
 
@@ -95,6 +95,84 @@ _AI_UNSUPPORTED = {"CN", "HK", "MO", "RU", "IR", "BY", "KP", "SY", "CU", "VE"}
 _STREAMING_UNSUPPORTED = {"CN", "RU", "IR", "BY", "KP", "SY", "CU"}
 
 
+def _build_static_landing_proxy(cfg: Config, dialer_proxy: str) -> dict[str, Any] | None:
+    """按环境变量解析可选固定落地节点 (使用 Mihomo dialer-proxy 串联在中转节点之后).
+
+    支持格式:
+      - URI: socks5://[user:pass@]host:port / http://[user:pass@]host:port / ss://cipher:pass@host:port / trojan://pass@host:port
+      - 简写: host:port (配合 STATIC_LANDING_TYPE / STATIC_LANDING_USER / STATIC_LANDING_PASSWORD / STATIC_LANDING_CIPHER)
+    未设置 STATIC_LANDING 时返回 None (不改动原有节点与分组).
+    """
+    raw = (cfg.static_landing or "").strip()
+    if not raw:
+        return None
+
+    scheme = (cfg.static_landing_type or "socks5").strip().lower()
+    user = cfg.static_landing_user or ""
+    password = cfg.static_landing_password or ""
+    cipher = cfg.static_landing_cipher or "aes-256-gcm"
+
+    if "://" in raw:
+        parsed = urlparse(raw)
+        if parsed.scheme:
+            scheme = parsed.scheme.lower()
+        host = parsed.hostname or ""
+        port = parsed.port or (443 if scheme in ("https", "trojan") else 1080 if scheme == "socks5" else 8080)
+        if parsed.username is not None:
+            if scheme == "ss":
+                cipher = unquote(parsed.username)
+            elif scheme == "trojan" and parsed.password is None:
+                password = unquote(parsed.username)
+            else:
+                user = unquote(parsed.username)
+        if parsed.password is not None:
+            password = unquote(parsed.password)
+    else:
+        host, port = _split_entry(raw)
+
+    if not host:
+        return None
+
+    proxy: dict[str, Any] = {
+        "name": cfg.static_landing_name or "🔗 固定落地",
+        "server": host,
+        "port": int(port),
+        "dialer-proxy": dialer_proxy,
+    }
+    if scheme in ("socks", "socks5"):
+        proxy["type"] = "socks5"
+        proxy["udp"] = True
+        if user:
+            proxy["username"] = user
+        if password:
+            proxy["password"] = password
+    elif scheme in ("http", "https"):
+        proxy["type"] = "http"
+        if scheme == "https":
+            proxy["tls"] = True
+        if user:
+            proxy["username"] = user
+        if password:
+            proxy["password"] = password
+    elif scheme in ("ss", "shadowsocks"):
+        proxy["type"] = "ss"
+        proxy["cipher"] = cipher
+        proxy["password"] = password
+        proxy["udp"] = True
+    elif scheme == "trojan":
+        proxy["type"] = "trojan"
+        proxy["password"] = password
+        proxy["udp"] = True
+        proxy["sni"] = host
+    else:
+        proxy["type"] = scheme
+        if user:
+            proxy["username"] = user
+        if password:
+            proxy["password"] = password
+    return proxy
+
+
 def build_clash_config(entries: list[dict[str, Any]], cfg: Config) -> dict[str, Any]:
     """构建精简高性能 Mihomo/Clash 配置字典."""
     proxies: list[dict[str, Any]] = []
@@ -165,16 +243,47 @@ def build_clash_config(entries: list[dict[str, Any]], cfg: Config) -> dict[str, 
             )
             region_group_names.append(gname)
 
-    asia_ai_members = [n for c in ("JP", "SG", "TW", "KR") for n in by_region.get(c, [])]
+    asia_ai_members = [n for c in ("TW", "JP", "SG", "KR") for n in by_region.get(c, [])]
     auto_members = (asia_ai_members or ai_names or all_names)[:15]
     dns_members = (asia_ai_members or ai_names or all_names)[:6]
     ai_region_names = [g for g in ("🇺🇸 美国/北美", "🇯🇵 日本优选", "🇰🇷 韩国优选", "🇸🇬 新加坡/台湾", "🇪🇺 欧洲优选", "🌏 东南亚/澳新") if g in region_group_names]
+
+    # 可选: 固定落地链式代理 (本机 -> 🌉 住宅中转 [优先日韩台住宅] -> 🔗 固定落地)
+    landing_group_extra: list[dict[str, Any]] = []
+    landing_name: str | None = None
+    if cfg.static_landing:
+        transit_group_name = "🌉 住宅中转"
+        pref_resi = [
+            item["label"]
+            for item in entries
+            if str(item.get("country_code") or "").upper() in ("JP", "KR", "TW")
+            and (item.get("node") or {}).get("residential") == "residential"
+        ]
+        transit_members = (pref_resi or asia_ai_members or ai_names or all_names)[:12]
+        landing_proxy = _build_static_landing_proxy(cfg, transit_group_name)
+        if landing_proxy and transit_members:
+            proxies.append(landing_proxy)
+            landing_name = str(landing_proxy["name"])
+            landing_group_extra.append(
+                {
+                    "name": transit_group_name,
+                    "type": "url-test",
+                    "url": "https://cp.cloudflare.com/generate_204",
+                    "interval": 600,
+                    "tolerance": 80,
+                    "lazy": True,
+                    "proxies": transit_members,
+                }
+            )
+
+    main_proxies = ["⚡ 自动优选"] + ([landing_name] if landing_name else []) + region_group_names + ["🎯 全球直连"] + all_names
+    ai_proxies = ([landing_name] if landing_name else []) + ai_region_names + ["⚡ 自动优选"] + (ai_names or all_names)[:15]
 
     proxy_groups: list[dict[str, Any]] = [
         {
             "name": "🚀 节点选择",
             "type": "select",
-            "proxies": ["⚡ 自动优选"] + region_group_names + ["🎯 全球直连"] + all_names,
+            "proxies": main_proxies,
         },
         {
             "name": "⚡ 自动优选",
@@ -188,8 +297,9 @@ def build_clash_config(entries: list[dict[str, Any]], cfg: Config) -> dict[str, 
         {
             "name": "🤖 AI & Antigravity",
             "type": "select",
-            "proxies": ai_region_names + ["⚡ 自动优选"] + (ai_names or all_names)[:15],
+            "proxies": ai_proxies,
         },
+        *landing_group_extra,
         {
             "name": "💻 GitHub & 开发",
             "type": "select",
