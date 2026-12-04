@@ -63,11 +63,11 @@ class Config:
     min_uptime_minutes: int = 30
     max_fraud_score: int = 45
 
-    # 输出规模控制 (兼顾国家丰富度与 Clash 轻量加载)
-    max_nodes_per_country: int = 6
-    max_total_nodes: int = 50
-    lite_total_nodes: int = 20
-    history_max_keep: int = 40
+    # 输出规模控制 (兼顾国家丰富度、30+ 精选家宽与 Clash 轻量加载)
+    max_nodes_per_country: int = 12
+    max_total_nodes: int = 60
+    lite_total_nodes: int = 30
+    history_max_keep: int = 60
 
     # 优选入口校验与精简
     optimal_apis: list[str] = field(default_factory=list)
@@ -225,7 +225,7 @@ def load_config(env: Mapping[str, str] | None = None, repo_dir: str | None = Non
         upstream_data_url=_env_value(env, "UPSTREAM_DATA_URL"),
         concurrency=max(1, int(_env_value(env, "CHECK_CONCURRENCY", "24"))),
         check_timeout=float(_env_value(env, "CHECK_TIMEOUT", "18")),
-        max_check_nodes=int(_env_value(env, "MAX_CHECK_NODES", "160")),
+        max_check_nodes=int(_env_value(env, "MAX_CHECK_NODES", "200")),
         check_retries=max(0, int(_env_value(env, "CHECK_RETRIES", "1"))),
         sstp_probe=_parse_bool(_env_value(env, "SSTP_PROBE", "0"), False),
         sstp_rescue=_parse_bool(_env_value(env, "SSTP_RESCUE", "0"), False),
@@ -243,10 +243,10 @@ def load_config(env: Mapping[str, str] | None = None, repo_dir: str | None = Non
         max_sessions=max(0, int(_env_value(env, "MAX_SESSIONS", "80"))),
         min_uptime_minutes=max(0, int(_env_value(env, "MIN_UPTIME_MINUTES", "30"))),
         max_fraud_score=max(0, int(_env_value(env, "MAX_FRAUD_SCORE", "45"))),
-        max_nodes_per_country=max(0, int(_env_value(env, "MAX_NODES_PER_COUNTRY", "6"))),
-        max_total_nodes=max(0, int(_env_value(env, "MAX_TOTAL_NODES", "50"))),
-        lite_total_nodes=max(1, int(_env_value(env, "LITE_TOTAL_NODES", "20"))),
-        history_max_keep=max(0, int(_env_value(env, "HISTORY_MAX_KEEP", "40"))),
+        max_nodes_per_country=max(0, int(_env_value(env, "MAX_NODES_PER_COUNTRY", "12"))),
+        max_total_nodes=max(0, int(_env_value(env, "MAX_TOTAL_NODES", "60"))),
+        lite_total_nodes=max(1, int(_env_value(env, "LITE_TOTAL_NODES", "30"))),
+        history_max_keep=max(0, int(_env_value(env, "HISTORY_MAX_KEEP", "60"))),
         optimal_apis=optimal_apis,
         optimal_api_timeout=float(_env_value(env, "OPTIMAL_API_TIMEOUT", "12")),
         edge_probe=_parse_bool(_env_value(env, "EDGE_PROBE", "1"), True),

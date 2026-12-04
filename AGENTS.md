@@ -75,8 +75,8 @@ Never write test artifacts into the repository working tree (use a temporary dir
 
 ### 3.3 Multi-Country Diversity vs. AI/Streaming Rule-Group Isolation
 - **Maximize country diversity in `nodes.txt`**:
-  - Select verification candidates round-robin per country (`checker.py`, `MAX_CHECK_NODES=160`) so high-volume countries (JP/KR) never starve smaller countries.
-  - Curate outputs with balanced caps (`MAX_NODES_PER_COUNTRY=6`, `MAX_TOTAL_NODES=50`, `LITE_TOTAL_NODES=20` round-robin) and exclude only `CN` in `output.py`.
+  - Select verification candidates round-robin per country (`checker.py`, `MAX_CHECK_NODES=200`) so high-volume countries (JP/KR) never starve smaller countries.
+  - Curate outputs with balanced caps (`MAX_NODES_PER_COUNTRY=12`, `MAX_TOTAL_NODES=60`, `LITE_TOTAL_NODES=30` round-robin) and exclude only `CN` in `output.py`.
 - **Isolate restricted countries at the Clash rule-group layer** (`clash_export.py`, `clash/edgetunnel-lite-override.js`), not by stripping them from `nodes.txt`:
   - `🚀 节点选择` (or manual full-country selector): includes **all** published countries.
   - `🤖 AI & Antigravity` and `⚡ 自动优选`: **must exclude** AI-restricted regions (`CN, HK, MO, RU, IR, BY, KP, SY, CU, VE`).
