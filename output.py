@@ -197,6 +197,7 @@ def build_outputs(
     blacklist_skipped: int = 0,
     raw_tw_count: int | None = None,
     vpntaiwan_state: dict[str, Any] | None = None,
+    asia_proxies_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """汇总检测结果, 按质量精简后生成 data.json 内容."""
     results_list = list(results)
@@ -286,6 +287,8 @@ def build_outputs(
     }
     if vpntaiwan_state:
         payload["vpntaiwan_state"] = vpntaiwan_state
+    if asia_proxies_state:
+        payload["asia_proxies_state"] = asia_proxies_state
     return payload
 
 
@@ -330,6 +333,7 @@ def format_node_entries(
         zh = COUNTRY_ZH.get(code) or (code if code != "?" else "未知")
         counters = {kind: 0 for kind, _ in NETWORK_BUCKETS}
         vpntw_counter = 0
+        proxy_counter = 0
         for node in sorted(grouped[code], key=_node_sort_key):
             kind = node.get("residential") or "unknown"
             if kind not in labels:
@@ -342,7 +346,11 @@ def format_node_entries(
             quality = node.get("quality")
             quality_suffix = f"-Q{int(round(float(quality)))}" if isinstance(quality, (int, float)) else ""
 
-            if node.get("source") == "vpntaiwan" or node.get("public_subscription"):
+            if node.get("source") == "asia_proxies":
+                proxy_counter += 1
+                label = f"{code}-RESI-proxy-{proxy_counter:02d}{fraud_suffix}{quality_suffix}"
+                landing_url = str(node.get("link") or "").strip() or f"sstp://vpn:vpn@{node['host']}:{node['port']}"
+            elif node.get("source") == "vpntaiwan" or node.get("public_subscription"):
                 vpntw_counter += 1
                 label = f"{code}-RESI-vpntaiwan-{vpntw_counter:02d}{fraud_suffix}{quality_suffix}"
                 landing_url = str(node.get("link") or "").strip() or f"sstp://vpn:vpn@{node['host']}:{node['port']}"

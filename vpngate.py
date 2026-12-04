@@ -25,6 +25,7 @@ import purity
 import sources
 import state
 from config import mask_secret
+from sources import asia_proxies as asia_proxies_source
 from sources import vpntaiwan as vpntaiwan_source
 
 
@@ -125,6 +126,19 @@ def main() -> None:
         except Exception as exc:  # noqa: BLE001
             logsetup.get("VPNTAIWAN").warning("vpntaiwan 可选来源异常 (已跳过, 不影响主流水线): %s: %s", type(exc).__name__, exc)
 
+    asia_proxies_state: dict[str, object] | None = None
+    if cfg.enable_asia_proxies:
+        try:
+            asia_nodes, asia_proxies_state = asia_proxies_source.collect_and_verify(
+                cfg, session, previous.asia_proxies_state
+            )
+            if asia_nodes:
+                results.extend(asia_nodes)
+        except Exception as exc:  # noqa: BLE001
+            logsetup.get("ASIA PROXIES").warning(
+                "亚洲代理池可选来源异常 (已跳过, 不影响主流水线): %s: %s", type(exc).__name__, exc
+            )
+
     success = [item for item in results if item.get("success")]
     failed = [item for item in results if not item.get("success")]
     worker_errors = [item for item in failed if item.get("worker_error")]
@@ -156,6 +170,7 @@ def main() -> None:
         blacklist_skipped,
         raw_tw_count=raw_tw_count,
         vpntaiwan_state=vpntaiwan_state,
+        asia_proxies_state=asia_proxies_state,
     )
     if data["stats"]["success"] == 0:
         raise FatalError("精选过滤后剩余 0 个节点 (请检查 RESIDENTIAL_ONLY 或质量门槛) — 不生成空结果, 保留上次产物")

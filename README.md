@@ -15,6 +15,7 @@
 | **偏好地区 & 台湾节点观测** | 台湾节点稀缺容易被日韩大池在复检/总量轮转阶段挤掉 | 新增 `PREFER_COUNTRIES=TW,JP,KR` 贯穿复检与精选全流程；每轮日志与 `data.json` 记录 `stats.tw_counts`（原始 / 判定 / 精选） |
 | **轻量 Mihomo & 可选固定落地** | 第三方订阅转换动辄 2 万行规则 + 百节点 `load-balance` 导致 Clash 卡顿 | 原生输出 `clash.yaml`（`.mrs` 二进制规则 + 零泄露 DoH + AI/流媒体高危区隔离 + 微信/国内直连），并预留可选 **`STATIC_LANDING` + `dialer-proxy` 链式固定落地**（不配时零侵入） |
 | **可选 `vpntaiwan` 台湾家宽补池** | VPN Gate 经常长时间无台湾节点，而公开订阅里大量云厂商 IP 冒充“台湾” | 默认关闭（`ENABLE_VPNTAIWAN=0`）；开启后只收 Worker 可直拨协议（`socks5` / `http` / `https` / `turn`），DoH 解析 + 严格 ASN 白名单（台湾 HiNet 等 12 个家宽 ASN 优先，剔除 Google/阿里云/GTHost/CF 等云 ASN）+ 必须走 `CHECK_WORKER` 全链实测与出口复验，保留原域名、标注公开订阅且不排默认首位 |
+| **可选亚洲免费代理池补池** | 免费 `socks5`/`http` 代理池连通率低（1–7%）且国家标签常造假 | 新增 `sources/asia_proxies.py`（默认关闭 `ENABLE_ASIA_PROXIES=0`），同时拉取 `proxifly/free-proxy-list` 与 `monosans/proxy-list`，仅留 `socks5`/`http`/`https`，ASN 白名单预筛 + **强制走 `CHECK_WORKER` 连续 2 次测通** + 真实出口国家/ASN/rDNS 复验，每国最多 3 个，标注公开代理池（仅限测试，勿登录账号）且绝不排默认首位 |
 
 ---
 
@@ -137,6 +138,10 @@ PUBLIC_DIR=/tmp/get-gate-out CHECK_WORKER="https://your-worker.workers.dev/check
 | `VPNTAIWAN_COUNTRIES` | Variable | `TW,JP,KR` | `vpntaiwan` 允许的家宽目标地区（台湾优先） |
 | `VPNTAIWAN_MAX_FAILS` | env | `3` | `vpntaiwan` 单个落地连续验证失败达到该次数自动下线 |
 | `EXTRA_BAD_ASNS` | Variable | 空 | 逗号分隔的额外云厂商/机房黑名单 ASN（在内置 Google/Alibaba/GTHost/CF 等基础上追加） |
+| `ENABLE_ASIA_PROXIES` | Variable | `0` | 可选亚洲免费代理池（`proxifly` + `monosans`）补池开关（默认关闭；开启后需配 `CHECK_WORKER`/`DOMAIN`） |
+| `ASIA_PROXIES_COUNTRIES` | Variable | `TW,JP,KR` | 亚洲代理池允许的真实出口国家（不信任源站国家标签，按 Worker 出口复验） |
+| `ASIA_PROXIES_MAX_PER_COUNTRY` | Variable | `3` | 亚洲代理池每国最多发布节点数 |
+| `ASIA_PROXIES_MAX_CHECK` | env | `40` | 每轮提交给 Worker 验证的亚洲代理池候选上限 |
 
 ---
 

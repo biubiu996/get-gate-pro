@@ -120,6 +120,17 @@ class Config:
     vpntaiwan_countries: list[str] = field(default_factory=lambda: ["TW", "JP", "KR"])
     extra_bad_asns: frozenset[int] = field(default_factory=frozenset)
 
+    # 可选: 亚洲免费公开代理池 (proxifly + monosans, 默认关闭 ENABLE_ASIA_PROXIES=0, 必须走 CHECK_WORKER 连续2次验通)
+    enable_asia_proxies: bool = False
+    asia_proxies_countries: list[str] = field(default_factory=lambda: ["TW", "JP", "KR"])
+    asia_proxies_max_per_country: int = 3
+    asia_proxies_max_check: int = 40
+    asia_proxies_max_fails: int = 3
+    asia_proxies_timeout: float = 15.0
+    asia_proxies_max_bytes: int = 4 * 1024 * 1024
+    proxifly_base_url: str = "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/countries"
+    monosans_url: str = "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies.json"
+
     secret_key: str = field(default="", repr=False)
     site_url: str = DEFAULT_SITE_URL
     nodes_url: str = ""
@@ -251,6 +262,9 @@ def load_config(env: Mapping[str, str] | None = None, repo_dir: str | None = Non
     vpntw_cc_raw = _env_value(env, "VPNTAIWAN_COUNTRIES")
     vpntaiwan_countries = [c.upper() for c in split_list(vpntw_cc_raw)] if vpntw_cc_raw else ["TW", "JP", "KR"]
 
+    asia_cc_raw = _env_value(env, "ASIA_PROXIES_COUNTRIES")
+    asia_proxies_countries = [c.upper() for c in split_list(asia_cc_raw)] if asia_cc_raw else ["TW", "JP", "KR"]
+
     extra_bad_asns_set: set[int] = set()
     for token in split_list(_env_value(env, "EXTRA_BAD_ASNS")):
         cleaned = token.upper().lstrip("AS")
@@ -340,6 +354,23 @@ def load_config(env: Mapping[str, str] | None = None, repo_dir: str | None = Non
         vpntaiwan_max_fails=max(1, int(_env_value(env, "VPNTAIWAN_MAX_FAILS", "3"))),
         vpntaiwan_countries=vpntaiwan_countries,
         extra_bad_asns=frozenset(extra_bad_asns_set),
+        enable_asia_proxies=_parse_bool(_env_value(env, "ENABLE_ASIA_PROXIES", "0"), False),
+        asia_proxies_countries=asia_proxies_countries,
+        asia_proxies_max_per_country=max(1, min(10, int(_env_value(env, "ASIA_PROXIES_MAX_PER_COUNTRY", "3")))),
+        asia_proxies_max_check=max(1, min(120, int(_env_value(env, "ASIA_PROXIES_MAX_CHECK", "40")))),
+        asia_proxies_max_fails=max(1, int(_env_value(env, "ASIA_PROXIES_MAX_FAILS", "3"))),
+        asia_proxies_timeout=max(3.0, float(_env_value(env, "ASIA_PROXIES_TIMEOUT", "15"))),
+        asia_proxies_max_bytes=max(131072, int(_env_value(env, "ASIA_PROXIES_MAX_BYTES", str(4 * 1024 * 1024)))),
+        proxifly_base_url=_env_value(
+            env,
+            "PROXIFLY_BASE_URL",
+            "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/countries",
+        ).rstrip("/"),
+        monosans_url=_env_value(
+            env,
+            "MONOSANS_URL",
+            "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies.json",
+        ),
         secret_key=secret_key,
         site_url=site_url,
         nodes_url=nodes_url,

@@ -15,7 +15,7 @@ import edge
 import output
 import purity
 import sources
-from sources import vpntaiwan
+from sources import asia_proxies, vpntaiwan
 import state
 
 
@@ -937,3 +937,110 @@ def test_vpntaiwan_line_format_ordering_history_and_secret_key_guard(monkeypatch
     verified2, _ = vpntaiwan.collect_and_verify(cfg_on, checker.make_session(2), new_state, now=1_750_007_200)
     assert seen_checked == ["vpntw:good"]
     assert [v["host"] for v in verified2] == ["ok.tw.example"]
+
+
+def test_asia_proxies_parse_asn_filter_fake_country_guard_and_per_country_cap(monkeypatch):
+    # 1. 默认关闭 (ENABLE_ASIA_PROXIES=0)
+    cfg_off = config.load_config(env={"CHECK_WORKER": "https://w.example/check?sstp="})
+    assert cfg_off.enable_asia_proxies is False
+    assert asia_proxies.collect_and_verify(cfg_off, checker.make_session(2))[0] == []
+
+    # 2. 解析 monosans (仅留 socks5/http/https + 亚洲目标国 + RESI_ASNS, 剔除 socks4 与云厂商)
+    mono_payload = [
+        {"protocol": "socks5", "host": "183.98.112.223", "port": 1080, "exit_ip": "183.98.112.223",
+         "asn": {"autonomous_system_number": 4766, "autonomous_system_organization": "KT Corporation"},
+         "geolocation": {"country": {"iso_code": "KR"}}},
+        {"protocol": "socks4", "host": "183.98.112.224", "port": 1080, "exit_ip": "183.98.112.224",
+         "asn": {"autonomous_system_number": 4766, "autonomous_system_organization": "KT Corporation"},
+         "geolocation": {"country": {"iso_code": "KR"}}},
+        {"protocol": "http", "host": "13.53.96.102", "port": 8080, "exit_ip": "13.53.96.102",
+         "asn": {"autonomous_system_number": 16509, "autonomous_system_organization": "Amazon"},
+         "geolocation": {"country": {"iso_code": "JP"}}},
+    ]
+    mono_cands, mono_counts = asia_proxies.parse_monosans_proxies(mono_payload, ["TW", "JP", "KR"])
+    assert mono_counts["dialable_proto"] == 2
+    assert [c["link"] for c in mono_cands] == ["socks5://183.98.112.223:1080"]
+
+    # 3. 解析 proxifly (剔除 socks4, 不信任目录国家名)
+    pf_payload = [
+        {"protocol": "socks5", "ip": "114.32.10.1", "port": 1080, "score": 5},
+        {"protocol": "http", "ip": "180.34.95.17", "port": 8080, "score": 4},
+        {"protocol": "http", "ip": "180.34.95.18", "port": 8080, "score": 4},
+        {"protocol": "http", "ip": "180.34.95.19", "port": 8080, "score": 4},
+        {"protocol": "http", "ip": "180.34.95.20", "port": 8080, "score": 4},
+        {"protocol": "socks4", "ip": "114.32.10.99", "port": 4145, "score": 5},
+    ]
+    pf_rows, pf_counts = asia_proxies.parse_proxifly_country(pf_payload, "TW")
+    assert pf_counts == {"raw": 6, "dialable_proto": 5}
+
+    cfg_on = config.load_config(
+        env={
+            "CHECK_WORKER": "https://w.example/check?sstp=",
+            "ENABLE_ASIA_PROXIES": "1",
+            "ASIA_PROXIES_COUNTRIES": "TW,JP,KR",
+            "ASIA_PROXIES_MAX_PER_COUNTRY": "3",
+        }
+    )
+    ip_cache = {
+        "114.32.10.1": {"asn": 3462, "country_code": "TW", "org": "Data Communication Business Group"},
+        "180.34.95.17": {"asn": 4713, "country_code": "JP", "org": "OCN"},
+        "180.34.95.18": {"asn": 4713, "country_code": "JP", "org": "OCN"},
+        "180.34.95.19": {"asn": 4713, "country_code": "JP", "org": "OCN"},
+        "180.34.95.20": {"asn": 4713, "country_code": "JP", "org": "OCN"},
+    }
+    monkeypatch.setattr(checker, "lookup_rdns", lambda ip, timeout=1.5: "114-32-10-1.dynamic-ip.hinet.net" if ip.startswith("114.32.") else None)
+    merged, _ = asia_proxies.prefilter_and_merge_candidates(mono_cands, pf_rows, cfg_on, checker.make_session(2), ip_cache=ip_cache)
+    # 台湾 HiNet 排最前
+    assert merged[0]["host"] == "114.32.10.1"
+    assert merged[0]["hinet_ptr"] is True
+
+    # 4. Worker 连续2次验证 + 标台湾实出俄罗斯被拦截 + 每国最多 3 个 + 正确行格式 (非默认首位)
+    monkeypatch.setattr(asia_proxies, "_download_capped_json", lambda url, sess, timeout, max_bytes: mono_payload if "monosans" in url else (pf_payload if "/TW/" in url else []))
+    monkeypatch.setattr(purity, "fetch_ip_api_batch", lambda ips, sess, timeout: {ip: ip_cache[ip] for ip in ips if ip in ip_cache})
+
+    def _fake_worker_check(cands, sess, cfg_arg):
+        assert cfg_arg.check_samples >= 2  # 必须连续 >=2 次测通!
+        out = []
+        for idx, c in enumerate(cands):
+            r = dict(c)
+            if c["host"] == "114.32.10.1":
+                # 标台湾但 Worker 真实出口落到俄罗斯 RU -> 必须丢弃!
+                r.update({
+                    "success": True, "status": "success", "worker_latency_ms": 1500, "latency_ms": 1500, "jitter_ms": 40,
+                    "latency_samples": [1480, 1520], "residential": "residential",
+                    "exit": {"ip": "95.1.1.1", "asn": 3462, "country_code": "RU", "org": "Spoofed"},
+                })
+            elif c["host"] == "183.98.112.223":
+                # 仅 1 次样本 -> 不满足连续 2 次测通 -> 丢弃!
+                r.update({
+                    "success": True, "status": "success", "worker_latency_ms": 1800, "latency_ms": 1800, "jitter_ms": 0,
+                    "latency_samples": [1800], "residential": "residential",
+                    "exit": {"ip": "183.98.112.223", "asn": 4766, "country_code": "KR", "org": "KT Corporation"},
+                })
+            else:
+                # 4 个日本 OCN 全部真实出口 JP AS4713 通过 -> 每国上限 3 截断为 3 个!
+                r.update({
+                    "success": True, "status": "success", "worker_latency_ms": 1800 + idx * 50, "latency_ms": 1800 + idx * 50, "jitter_ms": 30,
+                    "latency_samples": [1780, 1820], "residential": "residential",
+                    "exit": {"ip": c["host"], "asn": 4713, "country_code": "JP", "org": "OCN"},
+                })
+            out.append(r)
+        return out
+
+    monkeypatch.setattr(checker, "check_all", _fake_worker_check)
+    monkeypatch.setattr(
+        purity,
+        "annotate",
+        lambda res, hist, c: [
+            item.update({"purity": {"schema": 2, "fraud": 8, "purity": 92}, "quality": 9, "quality_100": 88})
+            for item in res
+            if item.get("success")
+        ],
+    )
+    verified, _ = asia_proxies.collect_and_verify(cfg_on, checker.make_session(2))
+    assert len(verified) == 3  # 俄罗斯伪装台湾被滤, 单样本 KR 被滤, 4 个 JP 截断到每国 <=3!
+    assert all(v["country_code"] == "JP" for v in verified)
+
+    entries = output.format_node_entries(verified, ["172.64.229.7:443"])
+    assert entries[0]["label"] == "JP-RESI-proxy-01-F8-Q9"
+    assert entries[0]["line"].endswith("$http://180.34.95.17:8080")
