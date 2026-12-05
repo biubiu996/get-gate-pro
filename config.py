@@ -167,6 +167,7 @@ class Config:
     direct_timeout: float = 25.0
     direct_zmxoo_url: str = "https://tian.zmxoo.xyz/linkapi"
     direct_min_confirm_gap_sec: int = 0
+    direct_sub_b64: bool = True
     previous_direct_url: str = ""
 
     secret_key: str = field(default="", repr=False)
@@ -465,6 +466,7 @@ def load_config(env: Mapping[str, str] | None = None, repo_dir: str | None = Non
         direct_timeout=max(5.0, float(_env_value(env, "DIRECT_TIMEOUT", "25"))),
         direct_zmxoo_url=_env_value(env, "DIRECT_ZMXOO_URL", "https://tian.zmxoo.xyz/linkapi"),
         direct_min_confirm_gap_sec=max(0, int(_env_value(env, "DIRECT_MIN_CONFIRM_GAP_SEC", "0"))),
+        direct_sub_b64=_parse_bool(_env_value(env, "DIRECT_SUB_B64", "1"), True),
         previous_direct_url=previous_direct_url,
         secret_key=secret_key,
         site_url=site_url,

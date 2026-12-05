@@ -77,6 +77,7 @@ jobs:
           ENABLE_DIRECT_ZMXOO: ${{ vars.ENABLE_DIRECT_ZMXOO }}
           ENABLE_DIRECT_VPNTAIWAN: ${{ vars.ENABLE_DIRECT_VPNTAIWAN }}
           DIRECT_RESIDENTIAL_ONLY: ${{ vars.DIRECT_RESIDENTIAL_ONLY }}
+          DIRECT_SUB_B64: ${{ vars.DIRECT_SUB_B64 }}
           MIHOMO_VERSION: ${{ vars.MIHOMO_VERSION }}
 
       - name: Configure Pages

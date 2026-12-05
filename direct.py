@@ -1303,6 +1303,30 @@ def probe_via_mihomo(
 # ---------------------------------------------------------------------------
 
 
+def encode_direct_subscription(lines: list[str], *, encode_b64: bool = True) -> str:
+    """生成 nodes-direct.txt 内容: 默认采用标准订阅 Base64 编码 (参考主流机场/Shadowrocket/Clash provider 格式)."""
+    plain = "\n".join(lines) + "\n"
+    if not encode_b64:
+        return plain
+    return base64.b64encode(plain.encode("utf-8")).decode("ascii") + "\n"
+
+
+def _normalize_carryover_text(prev_text: str, *, encode_b64: bool = True) -> str:
+    """保留上一轮 nodes-direct.txt 时确保与当前编码策略一致 (旧明文自动升级为 Base64)."""
+    raw = (prev_text or "").strip()
+    if not raw:
+        return ""
+    if encode_b64:
+        if "://" in raw:
+            return base64.b64encode((raw + "\n").encode("utf-8")).decode("ascii") + "\n"
+        return raw + "\n"
+    if "://" not in raw:
+        decoded_lines = _decode_maybe_base64_links(raw)
+        if decoded_lines:
+            return "\n".join(decoded_lines) + "\n"
+    return raw + "\n"
+
+
 def collect_and_verify(
     cfg: Config,
     session: requests.Session,
@@ -1532,10 +1556,10 @@ def collect_and_verify(
             )
 
     if direct_lines:
-        direct_text: str | None = "\n".join(direct_lines) + "\n"
+        direct_text: str | None = encode_direct_subscription(direct_lines, encode_b64=cfg.direct_sub_b64)
     elif previous_direct_text and previous_direct_text.strip():
         log.info("本轮直连节点发布为 0, 保留上一次的 nodes-direct.txt (不清空)")
-        direct_text = previous_direct_text
+        direct_text = _normalize_carryover_text(previous_direct_text, encode_b64=cfg.direct_sub_b64)
     else:
         direct_text = None
 

@@ -1542,10 +1542,12 @@ def test_direct_pipeline_exit_ip_rules_caps_carryover_and_invariance(monkeypatch
     assert sec1["stats"]["published"] == 0
     assert sec1["stats"]["residential"] == 4  # n1(HiNet), n2(HiNet), n4(OCN), n5(OCN)
 
-    # 第 2 轮: 连续 2 次通过 -> 发布! 且 n1 入口是 34.80.1.1 机房但出口是 HiNet -> 判住宅并接着 TW-住宅-01 编为 02!
+    # 第 2 轮: 连续 2 次通过 -> 发布! 默认 Base64 编码输出 (不暴露明文链接/凭据), 解码后精确还原 2 行!
     txt2, sec2, st2 = direct.collect_and_verify(cfg_on, checker.make_session(2), st1, "", {("TW", "residential"): 1}, now=t0 + 3600)
     assert txt2 is not None
-    lines = [l for l in txt2.splitlines() if l.strip()]
+    assert "anytls://" not in txt2 and "tw1@" not in txt2  # 默认 Base64 编码, 不明文暴露
+    decoded_txt2 = base64.b64decode(txt2.strip()).decode("utf-8")
+    lines = [l for l in decoded_txt2.splitlines() if l.strip()]
     assert len(lines) == 2  # 每国上限 1 (1 TW + 1 JP), 总上限 2; F80 与 Google 机房均已丢弃!
     assert len(sec2["nodes"]) == 2
     assert sec2["nodes"][0]["label"].startswith("台湾-住宅-02-F4-Q")
@@ -1569,7 +1571,7 @@ def test_direct_pipeline_exit_ip_rules_caps_carryover_and_invariance(monkeypatch
     monkeypatch.setattr(direct, "probe_via_mihomo", lambda mbin, items, **kw: [dict(x, success=False, exit=None) for x in items])
     txt3, sec3, st3 = direct.collect_and_verify(cfg_on, checker.make_session(2), st2, txt2, {("TW", "residential"): 1}, now=t0 + 7200)
     assert sec3["stats"]["published"] == 0
-    assert txt3 == txt2  # 原样保留上次文件!
+    assert txt3 == txt2  # 原样保留上次 Base64 文件!
 
     # 3. 开关开/关时 nodes.txt / nodes-lite.txt / clash.yaml 逐字节一致!
     sstp_sample = [

@@ -149,6 +149,7 @@ PUBLIC_DIR=/tmp/get-gate-out CHECK_WORKER="https://your-worker.workers.dev/check
 | `ENABLE_DIRECT_NODES` | Variable | `0` | 直连协议节点总开关（默认关闭，`0` 时不下载不启动 `mihomo`、不生成 `nodes-direct.txt`；开启后绝不影响 `nodes.txt`/`nodes-lite.txt`/`clash.yaml`） |
 | `ENABLE_DIRECT_ZMXOO` / `ENABLE_DIRECT_VPNTAIWAN` | Variable | `1` / `0` | 直连节点源独立开关（`zmxoo.xyz` 默认开，`vpntaiwan` 默认关） |
 | `DIRECT_RESIDENTIAL_ONLY` | Variable | `1` | 直连节点默认仅发布经出口 IP 确认的真住宅（防止大量机房节点混入） |
+| `DIRECT_SUB_B64` | Variable | `1` | 直连订阅 `nodes-direct.txt` 默认采用标准 Base64 编码输出（兼容 Mihomo/Clash/Shadowrocket/v2rayN，不暴露明文链接） |
 | `MIHOMO_VERSION` | Variable | `v1.19.34` | Actions 临时下载 `mihomo` 检测工具的固定版本号（仅测活使用，不做链式、不写入产物） |
 
 ---
