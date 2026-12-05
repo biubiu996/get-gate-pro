@@ -168,8 +168,11 @@ def resolve_candidates_doh(
 
         item = dict(c)
         item["ip"] = ip
-        item["host"] = ip
-        item["link"] = f"sstp://vpn:vpn@{ip}:{port}"
+        # 域名型 SSTP (*.opengw.net) 必须保留原域名给 Cloudflare Worker 做 TLS 证书 SNI 校验;
+        # 纯 IP 来源沿用 ip; 探测与 IP 去重统一用 DoH 解析出的 ip (绝不走本机 DNS)
+        dial_host = str(c["raw_host"]).strip().lower() if not c.get("is_ipv4") else ip
+        item["host"] = dial_host
+        item["link"] = f"sstp://vpn:vpn@{dial_host}:{port}"
         item["protocol"] = "sstp"
         resolved.append(item)
 
@@ -413,6 +416,13 @@ def collect_and_verify(
     checker.filter_usable_results(worker_results, {}, extra_cfg)
 
     worker_passed = [r for r in worker_results if r.get("success")]
+    if worker_results and not worker_passed:
+        err_counts: dict[str, int] = defaultdict(int)
+        for r in worker_results:
+            err = str(r.get("error") or "unknown").strip()[:80]
+            err_counts[err] += 1
+        top_errs = sorted(err_counts.items(), key=lambda kv: -kv[1])[:3]
+        log.info("额外 SSTP Worker 复测未通过 (送检=%d), 主要原因: %s", len(worker_results), top_errs)
     if worker_passed:
         purity.annotate(worker_passed, list(purity_history or []), extra_cfg)
 

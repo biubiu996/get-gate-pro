@@ -2063,9 +2063,10 @@ def test_sstp_extra_parse_doh_dedupe_purity_ranking_and_off_invariance(monkeypat
     monkeypatch.setattr(vpntaiwan, "_resolve_hosts_parallel", _fake_resolve)
     resolved, doh_failed = sstp_extra.resolve_candidates_doh(doh_cands, checker.make_session(2))
     assert doh_failed == 1
-    assert [(r["ip"], r["port"], r["link"]) for r in resolved] == [
-        ("180.34.95.20", 443, "sstp://vpn:vpn@180.34.95.20:443"),
-        ("180.34.95.20", 1817, "sstp://vpn:vpn@180.34.95.20:1817"),
+    # 域名经 DoH 解析为 ip (供去重与直接探测), 但保留原 *.opengw.net 域名给 Cloudflare Worker TLS 校验
+    assert [(r["ip"], r["host"], r["port"], r["link"]) for r in resolved] == [
+        ("180.34.95.20", "ok.opengw.net", 443, "sstp://vpn:vpn@ok.opengw.net:443"),
+        ("180.34.95.20", "ok.opengw.net", 1817, "sstp://vpn:vpn@ok.opengw.net:1817"),
     ]
 
     # 3. 开关默认关 (ENABLE_SSTP_EXTRA=0) 时不发网络请求、输出逐字节一致

@@ -2036,12 +2036,13 @@ def collect_and_verify(
         "nodes": direct_meta_nodes,
     }
     log.info(
-        "直连节点汇总 (mode=%s, sticky=%d, max_fraud=%d): 候选=%d | mihomo通=%d | 住宅=%d | 纯净=%d | "
+        "直连节点汇总 (mode=%s, sticky=%d, max_fraud=%d): 候选=%d (黑名单跳过=%d) | mihomo通=%d | 住宅=%d | 纯净=%d | "
         "发布=%d (纯净=%d, fill=%d, 保留老节点=%d, 替换老节点=%d)",
         fill_mode,
         1 if cfg.pool_sticky else 0,
         cfg.pool_max_fraud,
         len(candidates),
+        blacklisted,
         len(mihomo_ok),
         residential_total,
         pure_total,
