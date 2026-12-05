@@ -13,6 +13,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from typing import Mapping
+from urllib.parse import urlsplit, urlunsplit
 
 DEFAULT_SITE_URL = "https://biubiu996.github.io/get-gate-pro"
 SECRET_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
@@ -131,6 +132,30 @@ class Config:
     proxifly_base_url: str = "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/countries"
     monosans_url: str = "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies.json"
 
+    # 可选: 5 源统一住宅代理池 (sources/proxy_pool.py, 默认关闭 ENABLE_RESI_POOL=0)
+    worker_check_base: str = field(default="", repr=False)
+    enable_resi_pool: bool = False
+    enable_proxifly: bool = True
+    enable_monosans: bool = True
+    enable_trio666: bool = True
+    enable_dpangestuw: bool = True
+    enable_gfpcom: bool = False
+    resi_pool_countries: list[str] = field(
+        default_factory=lambda: ["TW", "JP", "KR", "HK", "SG", "PH", "TR", "DE", "BO"]
+    )
+    pool_sample_cap: int = 1500
+    resi_pool_max_per_country: int = 3
+    resi_pool_max_total: int = 12
+    resi_pool_source_timeout: float = 60.0
+    resi_pool_tcp_timeout: float = 4.0
+    resi_pool_tcp_concurrency: int = 500
+    resi_pool_exit_timeout: float = 30.0
+    resi_pool_exit_concurrency: int = 50
+    resi_pool_min_confirm_gap_sec: int = 600
+    site_check: bool = False
+    site_check_timeout: float = 20.0
+    ipdeny_cache_dir: str = ""
+
     secret_key: str = field(default="", repr=False)
     site_url: str = DEFAULT_SITE_URL
     nodes_url: str = ""
@@ -219,6 +244,19 @@ def _env_value(env: Mapping[str, str], key: str, default: str = "") -> str:
     return (env.get(key) or default).strip()
 
 
+def _derive_worker_base(worker_check_url: str) -> str:
+    raw = (worker_check_url or "").strip()
+    if not raw:
+        return ""
+    parts = urlsplit(raw)
+    if not parts.scheme or not parts.netloc:
+        return ""
+    path = (parts.path or "").rstrip("/")
+    if path.lower().endswith("/check"):
+        path = path[: -len("/check")]
+    return urlunsplit((parts.scheme, parts.netloc, path, "", "")).rstrip("/")
+
+
 def load_config(env: Mapping[str, str] | None = None, repo_dir: str | None = None) -> Config:
     """从环境变量与数据文件构建配置 (供 main 调用)."""
     env = os.environ if env is None else env
@@ -265,6 +303,16 @@ def load_config(env: Mapping[str, str] | None = None, repo_dir: str | None = Non
     asia_cc_raw = _env_value(env, "ASIA_PROXIES_COUNTRIES")
     asia_proxies_countries = [c.upper() for c in split_list(asia_cc_raw)] if asia_cc_raw else ["TW", "JP", "KR"]
 
+    resi_cc_raw = _env_value(env, "RESI_POOL_COUNTRIES")
+    resi_pool_countries = (
+        [c.upper() for c in split_list(resi_cc_raw)]
+        if resi_cc_raw
+        else ["TW", "JP", "KR", "HK", "SG", "PH", "TR", "DE", "BO"]
+    )
+
+    worker_check_url = _env_value(env, "CHECK_WORKER")
+    worker_check_base = _env_value(env, "CHECK_WORKER_BASE").rstrip("/") or _derive_worker_base(worker_check_url)
+
     extra_bad_asns_set: set[int] = set()
     for token in split_list(_env_value(env, "EXTRA_BAD_ASNS")):
         cleaned = token.upper().lstrip("AS")
@@ -284,8 +332,9 @@ def load_config(env: Mapping[str, str] | None = None, repo_dir: str | None = Non
             "https://raw.githubusercontent.com/fdciabdul/Vpngate-Scraper-API/main/json/data.json",
         ),
         http_timeout=int(_env_value(env, "HTTP_TIMEOUT", "45")),
-        worker_check_url=_env_value(env, "CHECK_WORKER"),
+        worker_check_url=worker_check_url,
         upstream_data_url=_env_value(env, "UPSTREAM_DATA_URL"),
+        worker_check_base=worker_check_base,
         concurrency=max(1, int(_env_value(env, "CHECK_CONCURRENCY", "24"))),
         check_timeout=float(_env_value(env, "CHECK_TIMEOUT", "18")),
         max_check_nodes=int(_env_value(env, "MAX_CHECK_NODES", "200")),
@@ -371,6 +420,25 @@ def load_config(env: Mapping[str, str] | None = None, repo_dir: str | None = Non
             "MONOSANS_URL",
             "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies.json",
         ),
+        enable_resi_pool=_parse_bool(_env_value(env, "ENABLE_RESI_POOL", "0"), False),
+        enable_proxifly=_parse_bool(_env_value(env, "ENABLE_PROXIFLY", "1"), True),
+        enable_monosans=_parse_bool(_env_value(env, "ENABLE_MONOSANS", "1"), True),
+        enable_trio666=_parse_bool(_env_value(env, "ENABLE_TRIO666", "1"), True),
+        enable_dpangestuw=_parse_bool(_env_value(env, "ENABLE_DPANGESTUW", "1"), True),
+        enable_gfpcom=_parse_bool(_env_value(env, "ENABLE_GFPCOM", "0"), False),
+        resi_pool_countries=resi_pool_countries,
+        pool_sample_cap=max(50, int(_env_value(env, "POOL_SAMPLE_CAP", "1500"))),
+        resi_pool_max_per_country=max(1, min(10, int(_env_value(env, "RESI_POOL_MAX_PER_COUNTRY", "3")))),
+        resi_pool_max_total=max(1, min(50, int(_env_value(env, "RESI_POOL_MAX_TOTAL", "12")))),
+        resi_pool_source_timeout=max(5.0, float(_env_value(env, "RESI_POOL_SOURCE_TIMEOUT", "60"))),
+        resi_pool_tcp_timeout=max(1.0, float(_env_value(env, "RESI_POOL_TCP_TIMEOUT", "4"))),
+        resi_pool_tcp_concurrency=max(10, min(1000, int(_env_value(env, "RESI_POOL_TCP_CONCURRENCY", "500")))),
+        resi_pool_exit_timeout=max(30.0, float(_env_value(env, "RESI_POOL_EXIT_TIMEOUT", "30"))),
+        resi_pool_exit_concurrency=max(1, min(60, int(_env_value(env, "RESI_POOL_EXIT_CONCURRENCY", "50")))),
+        resi_pool_min_confirm_gap_sec=max(0, int(_env_value(env, "RESI_POOL_MIN_CONFIRM_GAP_SEC", "600"))),
+        site_check=_parse_bool(_env_value(env, "SITE_CHECK", "0"), False),
+        site_check_timeout=max(5.0, float(_env_value(env, "SITE_CHECK_TIMEOUT", "20"))),
+        ipdeny_cache_dir=_env_value(env, "IPDENY_CACHE_DIR"),
         secret_key=secret_key,
         site_url=site_url,
         nodes_url=nodes_url,

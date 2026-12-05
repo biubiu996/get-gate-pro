@@ -22,6 +22,8 @@ class PreviousState:
     stats: dict[str, dict[str, Any]] = field(default_factory=dict)
     vpntaiwan_state: dict[str, Any] = field(default_factory=dict)
     asia_proxies_state: dict[str, Any] = field(default_factory=dict)
+    resi_pool_state: dict[str, Any] = field(default_factory=dict)
+    previous_resi_pool_nodes: list[dict[str, Any]] = field(default_factory=list)
 
 
 def node_key(node: dict[str, Any]) -> str:
@@ -288,6 +290,94 @@ def update_stats(
         stats.pop(key, None)
 
 
+def is_resi_pool_blacklisted(rec: dict[str, Any] | None, now: int) -> bool:
+    """判断代理池落地是否处于 24h 黑名单内 (可用率 <50% 或 TLS 证书异常)."""
+    if not isinstance(rec, dict):
+        return False
+    until = int(rec.get("blacklist_until") or 0)
+    return until > int(now)
+
+
+def record_resi_pool_outcome(
+    history: dict[str, dict[str, Any]],
+    key: str,
+    *,
+    ok: bool,
+    now: int,
+    cert_error: bool = False,
+    min_confirm_gap_sec: int = 600,
+    max_history: int = 24,
+    blacklist_hours: float = 24.0,
+) -> dict[str, Any]:
+    """记录单个代理池落地最近 24 次的历史并执行发布/下线/黑名单状态机.
+
+    规则:
+      - TLS 证书异常 (疑似 MITM): 立即拉黑 24h 并下线
+      - 连续 2 次通过且两次间隔 >= min_confirm_gap_sec (默认 10 分钟) 才进入 published=True
+      - 发布后任意 1 次失败即下线 (published=False)
+      - 最近 24 次历史 (样本 >=2) 可用率 <50% 进黑名单 24h
+    """
+    ts = int(now)
+    rec = dict(history.get(key) or {})
+    recent = [
+        [int(e[0]), int(e[1])]
+        for e in (rec.get("recent") or [])
+        if isinstance(e, list) and len(e) >= 2
+    ]
+    recent.append([ts, 1 if (ok and not cert_error) else 0])
+    if len(recent) > max_history:
+        recent = recent[-max_history:]
+    rec["recent"] = recent
+    rec["seen"] = len(recent)
+    rec["ok"] = sum(e[1] for e in recent)
+    rec["uptime_24"] = round(rec["ok"] / max(1, rec["seen"]), 3)
+    rec["last"] = ts
+
+    was_published = bool(rec.get("published"))
+    prev_consec = int(rec.get("consecutive_ok") or 0)
+    first_ok_ts = int(rec.get("first_ok_ts") or 0)
+
+    if cert_error:
+        rec["published"] = False
+        rec["consecutive_ok"] = 0
+        rec["first_ok_ts"] = 0
+        rec["last_fail"] = ts
+        rec["cert_error"] = True
+        rec["blacklist_until"] = ts + int(blacklist_hours * 3600)
+    elif ok:
+        rec["last_ok"] = ts
+        if was_published:
+            rec["published"] = True
+            rec["consecutive_ok"] = prev_consec + 1
+            if not first_ok_ts:
+                rec["first_ok_ts"] = ts
+        elif prev_consec >= 1 and first_ok_ts > 0:
+            if (ts - first_ok_ts) >= min_confirm_gap_sec:
+                rec["published"] = True
+                rec["consecutive_ok"] = prev_consec + 1
+            else:
+                # 两次间隔不足 10 分钟, 保持待确认状态 (不重置 first_ok_ts)
+                rec["published"] = False
+                rec["consecutive_ok"] = prev_consec
+        else:
+            rec["published"] = False
+            rec["consecutive_ok"] = 1
+            rec["first_ok_ts"] = ts
+    else:
+        # 发布后失败 1 次即刻下线
+        rec["published"] = False
+        rec["consecutive_ok"] = 0
+        rec["first_ok_ts"] = 0
+        rec["last_fail"] = ts
+
+    # 最近 24 次可用率 <50% (至少 2 次记录) 进黑名单 24h
+    if len(recent) >= 2 and rec["uptime_24"] < 0.5:
+        rec["blacklist_until"] = max(int(rec.get("blacklist_until") or 0), ts + int(blacklist_hours * 3600))
+
+    history[key] = rec
+    return rec
+
+
 def fetch_previous_state(url: str, timeout: float, max_keep: int = 40) -> PreviousState:
     """读取上一轮 data.json 的优质历史节点 (按综合质量分截断, 避免历史滚雪球)."""
     if not url:
@@ -359,6 +449,13 @@ def fetch_previous_state(url: str, timeout: float, max_keep: int = 40) -> Previo
     vpntw_state = dict(raw_vpntw) if isinstance(raw_vpntw, dict) else {}
     raw_asia = data.get("asia_proxies_state") if isinstance(data, dict) else None
     asia_state = dict(raw_asia) if isinstance(raw_asia, dict) else {}
+    raw_resi_pool = data.get("resi_pool_state") if isinstance(data, dict) else None
+    resi_pool_state = dict(raw_resi_pool) if isinstance(raw_resi_pool, dict) else {}
+    prev_resi_pool_nodes = [
+        dict(item)
+        for item in available
+        if isinstance(item, dict) and item.get("source_type") == "resi_pool" and item.get("link")
+    ]
     if dropped:
         log.info("历史节点: 丢弃 %d 个无 F/Q 的旧记录", dropped)
     log.info("历史节点: 从上一轮 data.json 取回 %d 个优质候选, %d 条统计", len(nodes), len(stats))
@@ -367,4 +464,6 @@ def fetch_previous_state(url: str, timeout: float, max_keep: int = 40) -> Previo
         stats=stats,
         vpntaiwan_state=vpntw_state,
         asia_proxies_state=asia_state,
+        resi_pool_state=resi_pool_state,
+        previous_resi_pool_nodes=prev_resi_pool_nodes,
     )

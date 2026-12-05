@@ -40,7 +40,7 @@ COUNTRY_ZH = {
     "FI": "芬兰", "NO": "挪威", "DK": "丹麦", "IE": "爱尔兰", "BE": "比利时",
     "AT": "奥地利", "HU": "匈牙利", "AR": "阿根廷", "CL": "智利", "CO": "哥伦比亚",
     "NZ": "新西兰", "ZA": "南非", "IL": "以色列", "AE": "阿联酋", "SA": "沙特", "IR": "伊朗",
-    "EG": "埃及", "HR": "克罗地亚", "BY": "白俄罗斯", "GD": "格林纳达",
+    "EG": "埃及", "HR": "克罗地亚", "BY": "白俄罗斯", "GD": "格林纳达", "BO": "玻利维亚",
     "LV": "拉脱维亚", "EE": "爱沙尼亚", "LT": "立陶宛", "SK": "斯洛伐克",
     "SI": "斯洛文尼亚", "BG": "保加利亚", "RS": "塞尔维亚", "GE": "格鲁吉亚",
     "MD": "摩尔多瓦", "AM": "亚美尼亚", "KZ": "哈萨克斯坦", "UZ": "乌兹别克斯坦",
@@ -96,12 +96,12 @@ def _node_sort_key(node: dict[str, Any]) -> tuple[Any, ...]:
     if lat is None:
         lat = node.get("latency_ms")
     return (
+        is_public_sub,
         0 if has_fraud else 1,
         int(round(float(fraud))) if has_fraud else 999,
         0 if has_q else 1,
         -(int(round(float(quality))) if has_q else -1),
         _TYPE_RANK.get(node.get("residential") or "unknown", 2),
-        is_public_sub,
         -stab_rank,
         lat is None,
         int(lat) if isinstance(lat, (int, float)) else 99999,
@@ -198,6 +198,7 @@ def build_outputs(
     raw_tw_count: int | None = None,
     vpntaiwan_state: dict[str, Any] | None = None,
     asia_proxies_state: dict[str, Any] | None = None,
+    resi_pool_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """汇总检测结果, 按质量精简后生成 data.json 内容."""
     results_list = list(results)
@@ -289,6 +290,8 @@ def build_outputs(
         payload["vpntaiwan_state"] = vpntaiwan_state
     if asia_proxies_state:
         payload["asia_proxies_state"] = asia_proxies_state
+    if resi_pool_state:
+        payload["resi_pool_state"] = resi_pool_state
     return payload
 
 
@@ -350,15 +353,15 @@ def format_node_entries(
                 proxy_counter += 1
                 label = f"{code}-RESI-proxy-{proxy_counter:02d}{fraud_suffix}{quality_suffix}"
                 landing_url = str(node.get("link") or "").strip() or f"sstp://vpn:vpn@{node['host']}:{node['port']}"
-            elif node.get("source") == "vpntaiwan" or node.get("public_subscription"):
+            elif node.get("source") == "vpntaiwan":
                 vpntw_counter += 1
                 label = f"{code}-RESI-vpntaiwan-{vpntw_counter:02d}{fraud_suffix}{quality_suffix}"
                 landing_url = str(node.get("link") or "").strip() or f"sstp://vpn:vpn@{node['host']}:{node['port']}"
             else:
                 counters[kind] += 1
-                # 严格保持原仓库统一命名: 国家-类型-序号-F<欺诈分>-Q<综合分>
+                # 严格沿用统一命名: 国家-类型-序号-F<欺诈分>-Q<综合分> (SSTP 与 5 源住宅池共用连续计数, 无额外前后缀)
                 label = f"{zh}-{labels[kind]}-{counters[kind]:02d}{fraud_suffix}{quality_suffix}"
-                landing_url = f"sstp://vpn:vpn@{node['host']}:{node['port']}"
+                landing_url = str(node.get("link") or "").strip() or f"sstp://vpn:vpn@{node['host']}:{node['port']}"
 
             entries.append(
                 {

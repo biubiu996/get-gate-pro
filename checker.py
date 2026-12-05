@@ -56,8 +56,18 @@ RESI_ASNS: frozenset[int] = frozenset(
         2516, 4713, 9605, 17676, 17511, 2527, 2518, 17670, 4718,
         # 韩国 (KT、SK Broadband、LG Uplus/DACOM、SK Telecom、LG Powercomm)
         4766, 9318, 3786, 9644, 17858,
+        # 香港 (HKBN、HKT/PCCW Netvigator、HGC)
+        9269, 4760, 9304,
+        # 菲律宾 (实测出现过: PLDT、Globe、Converge)
+        9299, 4775, 132199, 17639,
+        # 土耳其 (9121 Türk Telekom 已实测; 34984/15924/16135/12735 按公开资料补充, 未实测)
+        9121, 34984, 15924, 16135, 12735,
+        # 德国 (3320/3209/6805/8881/31334, 实测暂未见住宅出口, 先纳入白名单)
+        3320, 3209, 6805, 8881, 31334,
+        # 玻利维亚 (6568/27882/25620/26210, 实测暂未见住宅出口, 先纳入白名单)
+        6568, 27882, 25620, 26210,
         # 北美/欧洲主流家宽补充
-        7922, 701, 7018, 20115, 3320, 12322, 2856,
+        7922, 701, 7018, 20115, 12322, 2856,
     }
 )
 
@@ -83,6 +93,7 @@ BAD_ASNS: frozenset[int] = frozenset({
     45102,   # Alibaba Cloud
     37963,   # Alibaba Cloud CN
     132203,  # Tencent Cloud
+    135377,  # UCloud / Cloud
     136907,  # Huawei Cloud
     31898,   # Oracle Cloud
     30088,   # GTHost
@@ -129,6 +140,7 @@ _ASN_RE = re.compile(r"(?:AS)?(\d{1,10})", re.I)
 
 _RESI_RDNS_PATTERNS = (
     re.compile(r"(?:^|\.)dynamic-ip\.hinet\.net$", re.I),
+    re.compile(r"(?:^|\.)hinet-ip\.hinet\.net$", re.I),
     re.compile(r"(?:^|\.)(?:dynamic|adsl|fttb|xdsl|ppp|dhcp)[^.]*\.hinet\.net$", re.I),
     re.compile(r"(?:^|\.)seed\.net\.tw$", re.I),
     re.compile(r"(?:^|\.)tfn\.net\.tw$", re.I),
@@ -348,21 +360,46 @@ def _apply_exit(out: dict[str, Any], payload: dict[str, Any]) -> None:
     )
 
 
-def build_worker_check_url(worker_check_url: str, landing_url: str, host: str, port: int) -> str:
+def derive_worker_base_url(worker_check_url: str) -> str:
+    """从旧 CHECK_WORKER (如 https://w.example/check?sstp=vpn:vpn@) 去掉 query 得到 CHECK_WORKER_BASE."""
+    raw = (worker_check_url or "").strip()
+    if not raw:
+        return ""
+    parts = urlsplit(raw)
+    if not parts.scheme or not parts.netloc:
+        return ""
+    path = (parts.path or "").rstrip("/")
+    if path.lower().endswith("/check"):
+        path = path[: -len("/check")]
+    return urlunsplit((parts.scheme, parts.netloc, path, "", "")).rstrip("/")
+
+
+def build_worker_check_url(
+    worker_check_url: str,
+    landing_url: str,
+    host: str,
+    port: int,
+    *,
+    worker_check_base: str = "",
+) -> str:
     """按协议构建 CheckSocks5 Worker 检测 URL.
 
     - 默认 SSTP: 严格保持原格式 `worker_check_url + quote(host:port)` (兼容 `?sstp=vpn:vpn@` 与 `?sstp=`)
-    - 其他 Worker 可拨协议 (socks5/http/https/turn): 归一化基址 `/check` 并拼接 `?<scheme>=<url-encoded rest>`
-      (匹配 cmliu/CF-Workers-CheckSocks5 `_worker.js` L139-170).
+    - 其他 Worker 可拨协议 (socks5/http/https/turn): 使用 `{CHECK_WORKER_BASE}/check?{proto}={rest}`
+      (若 CHECK_WORKER_BASE 未显式配置, 自动从 CHECK_WORKER 去掉 query 推导; 不破坏 SSTP 原逻辑).
     """
     raw_link = (landing_url or "").strip()
     if "://" in raw_link:
         scheme, _, rest = raw_link.partition("://")
         scheme_l = scheme.lower()
         if scheme_l in ("socks5", "http", "https", "turn"):
-            parts = urlsplit(worker_check_url)
-            base = urlunsplit((parts.scheme, parts.netloc, parts.path or "/check", "", ""))
-            return f"{base}?{scheme_l}={quote(rest, safe='')}"
+            base_raw = (worker_check_base or "").strip().rstrip("/") or derive_worker_base_url(worker_check_url)
+            if base_raw:
+                endpoint = base_raw if base_raw.lower().endswith("/check") else f"{base_raw}/check"
+            else:
+                parts = urlsplit(worker_check_url)
+                endpoint = urlunsplit((parts.scheme, parts.netloc, parts.path or "/check", "", ""))
+            return f"{endpoint}?{scheme_l}={quote(rest, safe='')}"
     return worker_check_url + quote(f"{host}:{port}", safe="")
 
 
@@ -374,7 +411,13 @@ def check_one(node: dict[str, Any], session: requests.Session, cfg: Config) -> d
     """
     proto = str(node.get("protocol") or "sstp").strip().lower() or "sstp"
     landing_url = str(node.get("link") or "").strip() or f"sstp://vpn:vpn@{node['host']}:{node['port']}"
-    url = build_worker_check_url(cfg.worker_check_url, landing_url, str(node["host"]), int(node["port"]))
+    url = build_worker_check_url(
+        cfg.worker_check_url,
+        landing_url,
+        str(node["host"]),
+        int(node["port"]),
+        worker_check_base=getattr(cfg, "worker_check_base", ""),
+    )
     out: dict[str, Any] = dict(node)
     out.update(RESULT_DEFAULTS)
     out["protocol"] = proto

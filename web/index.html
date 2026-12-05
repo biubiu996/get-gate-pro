@@ -95,7 +95,8 @@ function rowHtml(n) {
   if (n.residential === "residential") badge = '<span class="badge b-res">住宅</span>';
   else if (n.residential === "datacenter") badge = '<span class="badge b-dc">机房</span>';
   else badge = '<span class="badge b-unk">未知</span>';
-  if (n.public_subscription) badge += '<span class="badge b-pub" title="来自公开免费订阅，可能存在记录风险，请勿用于敏感账号">公开订阅</span>';
+  if (n.source_type === "resi_pool") badge += '<span class="badge b-pub" title="公开开放代理，可能随时消失或记录流量，切勿用于敏感登录">公开免费代理，非自有节点</span>';
+  else if (n.public_subscription) badge += '<span class="badge b-pub" title="来自公开免费订阅，可能存在记录风险，请勿用于敏感账号">公开订阅</span>';
   const exit = n.exit ? ((n.exit.ip || "?") + " · " + (n.exit.org || n.exit.country || "")) : "-";
   const latStr = n.latency_ms != null ? (n.latency_ms + ' ms' + (n.jitter_ms != null ? ' (±' + n.jitter_ms + ')' : '')) : '-';
   const spdStr = n.speed_mbps ? Math.round(n.speed_mbps) + ' M' : '-';

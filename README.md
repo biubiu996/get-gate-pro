@@ -15,7 +15,7 @@
 | **偏好地区 & 台湾节点观测** | 台湾节点稀缺容易被日韩大池在复检/总量轮转阶段挤掉 | 新增 `PREFER_COUNTRIES=TW,JP,KR` 贯穿复检与精选全流程；每轮日志与 `data.json` 记录 `stats.tw_counts`（原始 / 判定 / 精选） |
 | **轻量 Mihomo & 可选固定落地** | 第三方订阅转换动辄 2 万行规则 + 百节点 `load-balance` 导致 Clash 卡顿 | 原生输出 `clash.yaml`（`.mrs` 二进制规则 + 零泄露 DoH + AI/流媒体高危区隔离 + 微信/国内直连），并预留可选 **`STATIC_LANDING` + `dialer-proxy` 链式固定落地**（不配时零侵入） |
 | **可选 `vpntaiwan` 台湾家宽补池** | VPN Gate 经常长时间无台湾节点，而公开订阅里大量云厂商 IP 冒充“台湾” | 默认关闭（`ENABLE_VPNTAIWAN=0`）；开启后只收 Worker 可直拨协议（`socks5` / `http` / `https` / `turn`），DoH 解析 + 严格 ASN 白名单（台湾 HiNet 等 12 个家宽 ASN 优先，剔除 Google/阿里云/GTHost/CF 等云 ASN）+ 必须走 `CHECK_WORKER` 全链实测与出口复验，保留原域名、标注公开订阅且不排默认首位 |
-| **可选亚洲免费代理池补池** | 免费 `socks5`/`http` 代理池连通率低（1–7%）且国家标签常造假 | 新增 `sources/asia_proxies.py`（默认关闭 `ENABLE_ASIA_PROXIES=0`），同时拉取 `proxifly/free-proxy-list` 与 `monosans/proxy-list`，仅留 `socks5`/`http`/`https`，ASN 白名单预筛 + **强制走 `CHECK_WORKER` 连续 2 次测通** + 真实出口国家/ASN/rDNS 复验，每国最多 3 个，标注公开代理池（仅限测试，勿登录账号）且绝不排默认首位 |
+| **可选 5 源统一住宅代理池** | 免费代理 75% 端口不通、10s 超时会漏杀 90% 活节点、标签准确率不一、且半小时失活率高 | 新增 `sources/proxy_pool.py`（默认关闭 `ENABLE_RESI_POOL=0`），按独立开关接入实测覆盖率最高的 5 源（`proxifly` 9 国 / `monosans` / `trio666` / `dpangestuw` / 可选 `gfpcom` HTTP），统一 9 国池（`TW,JP,KR,HK,SG,PH,TR,DE,BO`）+ `ipdeny` 24h 缓存 CIDR 预筛 + `asyncio` 500 并发 TCP 预筛(4s) + 严格 TLS 证书校验出口测试(30s, 证书异常即拉黑 24h) + 自有 Worker 全链复测 + 严格 ASN 白名单（含 HK/PH/TR/DE/BO）+ 可选 AI 三站检测（`SITE_CHECK=1`）；连续 2 次（间隔 `>=10min`）才发布，失败 1 次下线，每国上限 3 / 总上限 12，沿用统一 `国家-类型-序号-F-Q` 命名 |
 
 ---
 
@@ -138,13 +138,16 @@ PUBLIC_DIR=/tmp/get-gate-out CHECK_WORKER="https://your-worker.workers.dev/check
 | `VPNTAIWAN_COUNTRIES` | Variable | `TW,JP,KR` | `vpntaiwan` 允许的家宽目标地区（台湾优先） |
 | `VPNTAIWAN_MAX_FAILS` | env | `3` | `vpntaiwan` 单个落地连续验证失败达到该次数自动下线 |
 | `EXTRA_BAD_ASNS` | Variable | 空 | 逗号分隔的额外云厂商/机房黑名单 ASN（在内置 Google/Alibaba/GTHost/CF 等基础上追加） |
-| `ENABLE_ASIA_PROXIES` | Variable | `0` | 可选亚洲免费代理池（`proxifly` + `monosans`）补池开关（默认关闭；开启后需配 `CHECK_WORKER`/`DOMAIN`） |
-| `ASIA_PROXIES_COUNTRIES` | Variable | `TW,JP,KR` | 亚洲代理池允许的真实出口国家（不信任源站国家标签，按 Worker 出口复验） |
-| `ASIA_PROXIES_MAX_PER_COUNTRY` | Variable | `3` | 亚洲代理池每国最多发布节点数 |
-| `ASIA_PROXIES_MAX_CHECK` | env | `40` | 每轮提交给 Worker 验证的亚洲代理池候选上限 |
+| `ENABLE_RESI_POOL` | Variable | `0` | 5 源统一住宅代理池总开关（默认关闭，`0` 时输出逐字节不变；需配 `CHECK_WORKER`/`DOMAIN`） |
+| `ENABLE_PROXIFLY` / `ENABLE_MONOSANS` / `ENABLE_TRIO666` / `ENABLE_DPANGESTUW` / `ENABLE_GFPCOM` | Variable | `1` / `1` / `1` / `1` / `0` | 5 源住宅代理池各源独立开关（`gfpcom` 约 55 万行，默认关，主要出 TR） |
+| `RESI_POOL_COUNTRIES` | Variable | `TW,JP,KR,HK,SG,PH,TR,DE,BO` | 统一住宅代理池目标 9 国（最终按 Worker 出口 IP 国家归类） |
+| `POOL_SAMPLE_CAP` | Variable | `1500` | 单一大源（`trio666`、`dpangestuw`、`gfpcom`）每国每轮随机抽样上限 |
+| `RESI_POOL_MAX_PER_COUNTRY` / `RESI_POOL_MAX_TOTAL` | Variable | `3` / `12` | 住宅代理池单国发布上限与总发布上限 |
+| `SITE_CHECK` | Variable | `0` | 设为 `1` 时对住宅池出口检测 `chatgpt.com`/`gemini.google.com`/`claude.ai`（仅淘汰明确封区，CF 403 挑战页只记录不淘汰） |
+| `CHECK_WORKER_BASE` | Secret/env | 自动从 `CHECK_WORKER` 推导 | Worker 基址（去掉 query），供 `socks5`/`http`/`https` 全链复测使用，不破坏 SSTP 原逻辑 |
 
 ---
 
 ## TODO（暂不实现，待观察后评估）
 
-- **Cloudflare Worker 原生 AnyTLS 客户端**：在 Worker（edgetunnel / CheckSocks5）内基于 `connect()` + TLS 实现 AnyTLS 会话分帧与填充，以支持 `vpntaiwan` 订阅中解析到台湾 HiNet 家宽（`AS3462` / `*.dynamic-ip.hinet.net`）的 AnyTLS 节点。当前 `sources/vpntaiwan.py` 已在日志中单独统计此类被跳过的台湾家宽备选，待确认其能稳定存活多日后再评估立项。
+- **Cloudflare Worker 原生 AnyTLS 客户端**：在 Worker（edgetunnel / CheckSocks5）内基于 `connect()` + TLS 实现 AnyTLS 会话分帧与填充，以支持 `vpntaiwan` 与 `zmxoo.xyz` 订阅中解析到台湾 HiNet（`AS3462`）与香港 Netvigator 的 AnyTLS/VLESS 真家宽节点。等确认这类节点能稳定存活多日后再评估立项。

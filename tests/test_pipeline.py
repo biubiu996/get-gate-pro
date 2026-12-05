@@ -15,7 +15,7 @@ import edge
 import output
 import purity
 import sources
-from sources import asia_proxies, vpntaiwan
+from sources import asia_proxies, proxy_pool, vpntaiwan
 import state
 
 
@@ -1044,3 +1044,253 @@ def test_asia_proxies_parse_asn_filter_fake_country_guard_and_per_country_cap(mo
     entries = output.format_node_entries(verified, ["172.64.229.7:443"])
     assert entries[0]["label"] == "JP-RESI-proxy-01-F8-Q9"
     assert entries[0]["line"].endswith("$http://180.34.95.17:8080")
+
+
+def test_proxy_pool_parsers_protocol_filter_cidr_asn_rdns_and_worker_base():
+    # 1. CHECK_WORKER_BASE 由旧 CHECK_WORKER 正确推导, SSTP 检测 URL 完全不变
+    cfg_base = config.load_config(env={"CHECK_WORKER": "https://w.example/check?sstp=vpn:vpn@"})
+    assert cfg_base.worker_check_base == "https://w.example"
+    assert cfg_base.enable_resi_pool is False
+    assert (
+        checker.build_worker_check_url(
+            cfg_base.worker_check_url,
+            "sstp://vpn:vpn@vpn1.opengw.net:443",
+            "vpn1.opengw.net",
+            443,
+            worker_check_base=cfg_base.worker_check_base,
+        )
+        == "https://w.example/check?sstp=vpn:vpn@vpn1.opengw.net%3A443"
+    )
+    assert (
+        checker.build_worker_check_url(
+            cfg_base.worker_check_url,
+            "socks5://1.2.3.4:1080",
+            "1.2.3.4",
+            1080,
+            worker_check_base=cfg_base.worker_check_base,
+        )
+        == "https://w.example/check?socks5=1.2.3.4%3A1080"
+    )
+    assert (
+        checker.build_worker_check_url(
+            cfg_base.worker_check_url,
+            "https://1.2.3.4:8443",
+            "1.2.3.4",
+            8443,
+            worker_check_base=cfg_base.worker_check_base,
+        )
+        == "https://w.example/check?https=1.2.3.4%3A8443"
+    )
+
+    # 2. CIDR 国家过滤 (ipdeny zone 解析与高速二分查找)
+    cidr_idx = proxy_pool.CountryCidrIndex.from_zone_texts(
+        {
+            "PH": "119.93.0.0/16\n",
+            "TR": "88.240.0.0/14\n",
+            "TW": "114.32.0.0/14\n",
+        }
+    )
+    assert cidr_idx.lookup("119.93.87.65") == "PH"
+    assert cidr_idx.lookup("88.241.10.20") == "TR"
+    assert cidr_idx.lookup("8.8.8.8") is None
+
+    # 3. 文本解析器 (带协议前缀 / 不带协议前缀) + 协议过滤 (socks4/anytls/vless 全部丢弃)
+    lines_with_proto = [
+        "socks5://119.93.87.65:1080",
+        "http://88.241.10.20:8080",
+        "https://114.32.1.5:8443",
+        "socks4://119.93.87.66:4145",
+        "anytls://114.32.1.6:443",
+        "vless://114.32.1.7:443",
+        "http://10.0.0.1:8080",  # 私网 IP 丢弃
+    ]
+    parsed_with = proxy_pool.parse_proxy_txt_lines(
+        lines_with_proto,
+        source_name="trio666",
+        cidr_index=cidr_idx,
+        allowed_countries={"PH", "TR", "TW"},
+    )
+    assert [(x["protocol"], x["host"], x["label_country"]) for x in parsed_with] == [
+        ("socks5", "119.93.87.65", "PH"),
+        ("http", "88.241.10.20", "TR"),
+        ("https", "114.32.1.5", "TW"),
+    ]
+
+    # 不带协议前缀 (按文件名指定 default_scheme)
+    parsed_bare = proxy_pool.parse_proxy_txt_lines(
+        ["119.93.87.70:1080", "8.8.8.8:1080"],
+        source_name="dpangestuw",
+        default_scheme="socks5",
+        cidr_index=cidr_idx,
+        allowed_countries={"PH", "TR", "TW"},
+    )
+    assert [(x["protocol"], x["host"], x["label_country"]) for x in parsed_bare] == [
+        ("socks5", "119.93.87.70", "PH"),
+    ]
+
+    # monosans JSON 解析 (丢弃 socks4, 保留 socks5/http/https)
+    mono = proxy_pool.parse_monosans_json(
+        [
+            {"protocol": "socks5", "host": "119.93.87.80", "port": 1080, "exit_ip": "119.93.87.80",
+             "asn": {"autonomous_system_number": 9299, "autonomous_system_organization": "PLDT"},
+             "geolocation": {"country": {"iso_code": "PH"}}},
+            {"protocol": "socks4", "host": "119.93.87.81", "port": 1080,
+             "geolocation": {"country": {"iso_code": "PH"}}},
+            {"protocol": "http", "host": "1.2.3.4", "port": 8080,
+             "geolocation": {"country": {"iso_code": "RU"}}},
+        ],
+        allowed_countries={"PH", "TR", "TW"},
+    )
+    assert [x["link"] for x in mono] == ["socks5://119.93.87.80:1080"]
+
+    # 4. 扩充后的 9 国 ASN 白名单 / 云厂商黑名单 / rDNS 加分
+    for resi_asn in (9269, 4760, 9304, 9299, 4775, 132199, 17639, 9121, 34984, 3320, 3209, 6568, 26210):
+        assert vpntaiwan.is_residential_whitelist_asn(resi_asn) is True
+    for bad_asn in (13335, 15169, 396982, 16509, 8075, 14061, 45102, 132203, 31898, 63949, 135377):
+        assert vpntaiwan.is_residential_whitelist_asn(bad_asn) is False
+    assert proxy_pool.has_rdns_bonus("1-2-3-4.dynamic-ip.hinet.net") is True
+    assert proxy_pool.has_rdns_bonus("220-134-5-4.hinet-ip.hinet.net") is True
+    assert proxy_pool.has_rdns_bonus("p123.kanagawa.ocn.ne.jp") is True
+    assert proxy_pool.has_rdns_bonus("ec2-1-2-3-4.amazonaws.com") is False
+
+    # 5. AI 站点检测: CF 403 挑战页只记录不淘汰; 明确封区才淘汰
+    ev_cf = proxy_pool.evaluate_ai_site_response(403, "cf-mitigated: challenge", "<title>Just a moment...</title>")
+    assert ev_cf["cf_challenge"] is True and ev_cf["blocked"] is False
+    ev_geo = proxy_pool.evaluate_ai_site_response(403, "", "Sorry, ChatGPT is not available in your country.")
+    assert ev_geo["blocked"] is True
+
+
+def test_proxy_pool_publish_state_machine_blacklist_and_unified_naming(monkeypatch):
+    # 1. 状态机: 连续 2 次且间隔 >=10min 才发布; 失败 1 次即下线; 24 次可用率 <50% 拉黑 24h; 证书异常立即拉黑 24h
+    hist: dict = {}
+    t0 = 1_750_000_000
+    r1 = state.record_resi_pool_outcome(hist, "rp:a", ok=True, now=t0, min_confirm_gap_sec=600)
+    assert r1["published"] is False  # 第 1 次不发布
+    r_too_soon = state.record_resi_pool_outcome(hist, "rp:a", ok=True, now=t0 + 300, min_confirm_gap_sec=600)
+    assert r_too_soon["published"] is False  # 间隔 <10min 仍不发布
+    r2 = state.record_resi_pool_outcome(hist, "rp:a", ok=True, now=t0 + 660, min_confirm_gap_sec=600)
+    assert r2["published"] is True  # 连续 2 次且 >=10min -> 正式发布!
+
+    # 发布后失败 1 次立即下线
+    r_fail = state.record_resi_pool_outcome(hist, "rp:a", ok=False, now=t0 + 4200, min_confirm_gap_sec=600)
+    assert r_fail["published"] is False
+
+    # 最近 24 次可用率 <50% 进黑名单 24h
+    state.record_resi_pool_outcome(hist, "rp:flaky", ok=False, now=t0)
+    r_blk = state.record_resi_pool_outcome(hist, "rp:flaky", ok=False, now=t0 + 3600)
+    assert r_blk["uptime_24"] < 0.5
+    assert state.is_resi_pool_blacklisted(r_blk, t0 + 3700) is True
+    assert state.is_resi_pool_blacklisted(r_blk, t0 + 3600 + 25 * 3600) is False
+
+    # TLS 证书异常立即拉黑 24h
+    r_mitm = state.record_resi_pool_outcome(hist, "rp:mitm", ok=False, now=t0, cert_error=True)
+    assert state.is_resi_pool_blacklisted(r_mitm, t0 + 60) is True
+
+    # 2. 统一命名: 完全走 output.format_node_entries 的 `国家-类型-序号-F<欺诈>-Q<综合>`, 与 SSTP 共用连续计数, 无额外前缀
+    sstp_ph = {
+        "host": "vpnph01.opengw.net", "port": 443, "country": "Philippines", "country_code": "PH",
+        "residential": "residential", "purity": {"fraud": 6, "purity": 94}, "quality": 9,
+        "worker_latency_ms": 3800,
+    }
+    pool_ph = {
+        "host": "119.93.87.65", "port": 1080, "protocol": "socks5", "link": "socks5://119.93.87.65:1080",
+        "country": "Philippines", "country_code": "PH", "residential": "residential",
+        "purity": {"fraud": 4, "purity": 96}, "quality": 9, "worker_latency_ms": 2100,
+        "source": "resi_pool:proxifly", "source_type": "resi_pool", "public_subscription": True,
+    }
+    pool_tr = {
+        "host": "88.241.10.20", "port": 8080, "protocol": "http", "link": "http://88.241.10.20:8080",
+        "country": "Turkey", "country_code": "TR", "residential": "residential",
+        "purity": {"fraud": 2, "purity": 98}, "quality": 9, "worker_latency_ms": 2400,
+        "source": "resi_pool:gfpcom", "source_type": "resi_pool", "public_subscription": True,
+    }
+    entries = output.format_node_entries([pool_ph, pool_tr, sstp_ph], ["172.64.229.7:443"])
+    # SSTP 永远排在公开代理池前面, 同国住宅共享连续计数 (01 -> 02), 且零额外前后缀!
+    assert entries[0]["label"] == "菲律宾-住宅-01-F6-Q9"
+    assert entries[0]["line"].endswith("$sstp://vpn:vpn@vpnph01.opengw.net:443")
+    assert entries[1]["label"] == "菲律宾-住宅-02-F4-Q9"
+    assert entries[1]["line"].endswith("$socks5://119.93.87.65:1080")
+    assert entries[2]["label"] == "土耳其-住宅-01-F2-Q9"
+    assert entries[2]["line"].endswith("$http://88.241.10.20:8080")
+
+    # 3. 统一每国上限 (3) 与总上限 (12) + 本轮为 0 时保留上一轮有效住宅
+    cfg_pool = config.load_config(
+        env={
+            "CHECK_WORKER": "https://w.example/check?sstp=vpn:vpn@",
+            "ENABLE_RESI_POOL": "1",
+            "RESI_POOL_MAX_PER_COUNTRY": "3",
+            "RESI_POOL_MAX_TOTAL": "5",
+            "RESI_POOL_MIN_CONFIRM_GAP_SEC": "600",
+        }
+    )
+    # 构造 4 个 PH + 4 个 TR 全部已有第 1 次通过历史 (>10min 前), 验证截断到每国 <=3 且总计 <=5
+    fake_cands = []
+    pre_hist = {}
+    for cc, base_ip, asn_num in [("PH", "119.93.87.", 9299), ("TR", "88.241.10.", 9121)]:
+        for i in range(4):
+            ip = f"{base_ip}{10 + i}"
+            nid = proxy_pool.proxy_key("socks5", ip, 1080)
+            fake_cands.append(
+                {
+                    "node_id": nid, "protocol": "socks5", "host": ip, "port": 1080,
+                    "link": f"socks5://{ip}:1080", "ip": ip, "label_country": cc, "pool_source": "proxifly",
+                }
+            )
+            pre_hist[nid] = {"recent": [[t0, 1]], "consecutive_ok": 1, "first_ok_ts": t0, "published": False, "last": t0}
+
+    monkeypatch.setattr(proxy_pool, "fetch_all_sources", lambda c, s, cidr_index=None: list(fake_cands))
+
+    async def _fake_tcp(cands, **kw):
+        return list(cands)
+
+    async def _fake_exit(cands, **kw):
+        return [dict(c, trace_exit_ip=c["host"], trace_exit_loc=c["label_country"]) for c in cands], []
+
+    monkeypatch.setattr(proxy_pool, "tcp_prefilter_async", _fake_tcp)
+    monkeypatch.setattr(proxy_pool, "exit_test_batch_async", _fake_exit)
+
+    def _fake_worker(cands, sess, c_arg):
+        out = []
+        for idx, c in enumerate(cands):
+            r = dict(c)
+            asn_num = 9299 if c["label_country"] == "PH" else 9121
+            r.update({
+                "success": True, "status": "success", "worker_latency_ms": 1500 + idx * 50,
+                "latency_ms": 1500 + idx * 50, "jitter_ms": 40, "residential": "residential",
+                "exit": {"ip": c["host"], "asn": asn_num, "country_code": c["label_country"], "org": "ISP"},
+            })
+            out.append(r)
+        return out
+
+    monkeypatch.setattr(checker, "check_all", _fake_worker)
+    monkeypatch.setattr(
+        purity,
+        "annotate",
+        lambda res, h, c: [
+            item.update({"purity": {"schema": 2, "fraud": 4, "purity": 96}, "quality": 9, "quality_100": 90})
+            for item in res
+            if item.get("success")
+        ],
+    )
+    selected, st = proxy_pool.collect_and_verify(
+        cfg_pool, checker.make_session(2), {"history": pre_hist}, [], now=t0 + 3600
+    )
+    assert len(selected) == 5  # 总上限 5
+    ph_cnt = sum(1 for n in selected if n["country_code"] == "PH")
+    tr_cnt = sum(1 for n in selected if n["country_code"] == "TR")
+    assert ph_cnt <= 3 and tr_cnt <= 3  # 每国上限 3
+
+    # 4. 本轮住宅池为 0 时 (如源全挂), 保留上一轮有效住宅行不清空!
+    monkeypatch.setattr(proxy_pool, "fetch_all_sources", lambda c, s, cidr_index=None: [])
+    monkeypatch.setattr(proxy_pool, "tcp_prefilter_async", lambda cands, **kw: _fake_tcp([]))
+    carried, _ = proxy_pool.collect_and_verify(
+        cfg_pool, checker.make_session(2), st, selected, now=t0 + 7200
+    )
+    assert len(carried) == 5
+    assert all(n.get("carried_over") is True for n in carried)
+
+    # 5. ENABLE_RESI_POOL=0 时输出与原流水线逐字节一致
+    cfg_off = config.load_config(env={"CHECK_WORKER": "https://w.example/check?sstp=vpn:vpn@"})
+    assert proxy_pool.collect_and_verify(cfg_off, checker.make_session(2))[0] == []
+    base_data = output.build_outputs([sstp_ph | {"success": True}], 1, 1, "test", cfg_off)
+    assert "resi_pool_state" not in base_data
