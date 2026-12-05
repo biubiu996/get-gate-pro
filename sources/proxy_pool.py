@@ -1,21 +1,23 @@
-"""5 源统一住宅代理池采集与全链验证器 (sources/proxy_pool.py).
+"""全球免费 Worker 落地池采集与全链验证器 (sources/proxy_pool.py).
 
 架构约束:
   1. 严格保持纯 edgetunnel 链路: 客户端 -> CF 优选入口 -> Worker -> $socks5:// | $http:// | $https:// 落地
   2. 默认关闭 (`ENABLE_RESI_POOL=0`), 关闭时输出与原流水线逐字节一致
-  3. 只接入 5 个实测高覆盖来源 (每源独立开关, 60s 超时, 单源失败不影响整体):
-     - proxifly 9 国 data.txt (默认开)
-     - monosans proxies.json (默认开)
-     - trio666/proxy-checker socks5.txt + http.txt (默认开, 抽样上限 POOL_SAMPLE_CAP=1500/国)
-     - dpangestuw/Free-Proxy socks5_proxies.txt + http_proxies.txt (默认开)
-     - gfpcom/free-proxy-list wiki http.txt (默认关, ENABLE_GFPCOM=1 开启, 抽样上限 1500/国)
-  4. 目标国家统一 9 国池: TW,JP,KR,HK,SG,PH,TR,DE,BO; 无国家标签源用 ipdeny CIDR (24h 缓存) 预过滤
+  3. Worker 落地来源 (按"纯净 + 长期可用"排序, 每源独立开关, 60s 超时, 单源失败不影响整体):
+     - proxifly 国家文件 (`ENABLE_PROXIFLY=1`, 默认开)
+     - monosans proxies.json (`ENABLE_MONOSANS=1`, 默认开)
+     - proxyscrape v4 API (`ENABLE_PROXYSCRAPE=1`, 默认开)
+     - trio666/proxy-checker (`ENABLE_TRIO666=0`, 默认关)
+     - dpangestuw/Free-Proxy (`ENABLE_DPANGESTUW=0`, 默认关)
+     - gfpcom/free-proxy-list http (`ENABLE_GFPCOM=0`, 默认关)
+  4. 目标国家 `POOL_COUNTRIES` 默认 `*` (全球); 每源抽样上限 `POOL_SAMPLE_CAP=700` 按 md5(协议://ip:port) 确定性排序
   5. 验证流程严格按序:
      (1) asyncio TCP 预筛 (4s, 并发 500)
-     (2) 经代理请求 https://www.cloudflare.com/cdn-cgi/trace (严格 TLS 证书校验, 超时 >=30s, 并发 <=60; 证书异常直接拉黑 24h)
+     (2) 经代理请求 https://www.cloudflare.com/cdn-cgi/trace (严格 TLS 证书校验, >=30s, <=60 并发; 丢弃 Tor loc=T1; 证书异常拉黑 24h)
      (3) 调用自有 Worker `{CHECK_WORKER_BASE}/check?{proto}={host:port}` 全链复测 (以 Worker 返回出口 IP 为准)
-     (4) 出口 IP 严格 ASN 白名单 + rDNS 加分 + purity.py 纯净度评分 + 可选 AI 三站检测 (`SITE_CHECK=1`)
-     (5) 连续 2 次 (间隔 >=10 分钟) 通过才发布; 发布后失败 1 次即下线; 最近 24 次可用率 <50% 拉黑 24h
+     (4) 出口 IP 严格 ASN 白名单 + rDNS 加分 + purity.py 纯净度评分 (`POOL_MAX_FRAUD=30` + ipapi.is 标记) + 可选 AI 三站检测 (`SITE_CHECK=1`)
+     (5) 连续 2 次 (间隔 >=10 分钟) 发布; `POOL_STICKY=1` 老节点不被普通新节点挤掉; `POOL_DROP_FAILS` 长寿节点容错;
+         `POOL_COUNTRY_FILL=pure|fill` 控制纯净优先与国家点亮
 """
 
 from __future__ import annotations
@@ -23,13 +25,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import bisect
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import ipaddress
 import json
 import os
-import random
 import re
 import ssl
+import statistics
 import struct
 import tempfile
 import time
@@ -41,6 +44,7 @@ import certifi
 import requests
 
 import checker
+import output
 import purity
 import state
 from config import Config
@@ -52,8 +56,14 @@ log = get("RESI POOL")
 ALLOWED_PROTOCOLS: frozenset[str] = frozenset({"socks5", "http", "https"})
 DEFAULT_COUNTRIES: tuple[str, ...] = ("TW", "JP", "KR", "HK", "SG", "PH", "TR", "DE", "BO")
 
+PROXIFLY_COUNTRIES_API = "https://api.github.com/repos/proxifly/free-proxy-list/contents/proxies/countries"
 PROXIFLY_TXT_TEMPLATE = "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/countries/{cc}/data.txt"
+PROXIFLY_ALL_TXT_URL = "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/all/data.txt"
 MONOSANS_JSON_URL = "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies.json"
+PROXYSCRAPE_V4_URL = (
+    "https://api.proxyscrape.com/v4/free-proxy-list/get"
+    "?request=display_proxies&proxy_format=protocolipport&format=json"
+)
 TRIO666_URLS: tuple[tuple[str, str], ...] = (
     ("socks5", "https://raw.githubusercontent.com/trio666/proxy-checker/main/socks5.txt"),
     ("http", "https://raw.githubusercontent.com/trio666/proxy-checker/main/http.txt"),
@@ -97,18 +107,6 @@ _AI_SITE_TARGETS: tuple[tuple[str, str, str], ...] = (
     ("claude", "claude.ai", "/"),
 )
 
-_COUNTRY_NAME = {
-    "TW": "Taiwan",
-    "JP": "Japan",
-    "KR": "Korea",
-    "HK": "Hong Kong",
-    "SG": "Singapore",
-    "PH": "Philippines",
-    "TR": "Turkey",
-    "DE": "Germany",
-    "BO": "Bolivia",
-}
-
 
 def _is_global_ipv4(text: str) -> bool:
     try:
@@ -119,9 +117,25 @@ def _is_global_ipv4(text: str) -> bool:
 
 
 def proxy_key(protocol: str, ip: str, port: int, auth: str = "") -> str:
-    """稳定匿名历史键 (不暴露凭据)."""
+    """稳定匿名历史键 (按 协议://ip:port 哈希, 不暴露凭据)."""
     digest = hashlib.sha256(f"{protocol.lower()}|{ip.strip()}|{int(port)}|{auth}".encode("utf-8")).hexdigest()[:16]
     return f"rp:{digest}"
+
+
+def sample_md5_key(item: dict[str, Any]) -> str:
+    """确定性抽样排序键: md5(协议://ip:port), 保证每轮抽到同一批代理以统计历史可用率."""
+    proto = str(item.get("protocol") or "").strip().lower()
+    host = str(item.get("host") or "").strip()
+    port = int(item.get("port") or 0)
+    return hashlib.md5(f"{proto}://{host}:{port}".encode("utf-8")).hexdigest()
+
+
+def sample_deterministic_md5(items: list[dict[str, Any]], cap: int) -> list[dict[str, Any]]:
+    """按 md5(协议://ip:port) 确定性排序取前 cap 个 (绝不使用随机数)."""
+    if cap <= 0 or len(items) <= cap:
+        return sorted(items, key=sample_md5_key)
+    ordered = sorted(items, key=sample_md5_key)
+    return ordered[:cap]
 
 
 def has_rdns_bonus(rdns: str | None) -> bool:
@@ -129,6 +143,16 @@ def has_rdns_bonus(rdns: str | None) -> bool:
         return False
     text = rdns.strip().rstrip(".").lower()
     return any(pat.search(text) for pat in _BONUS_RDNS_PATTERNS)
+
+
+def _github_headers(cfg: Config) -> dict[str, str]:
+    headers = {
+        "User-Agent": "Mozilla/5.0 (compatible; gate-checker/2.0)",
+        "Accept": "application/vnd.github+json",
+    }
+    if getattr(cfg, "github_token", ""):
+        headers["Authorization"] = f"Bearer {cfg.github_token}"
+    return headers
 
 
 # ---------------------------------------------------------------------------
@@ -185,7 +209,9 @@ def load_ipdeny_index(
     ttl_hours: float = 24.0,
     timeout: float = 30.0,
 ) -> CountryCidrIndex:
-    """加载 9 国 ipdeny aggregated.zone (本地临时目录缓存 24h, 单国失败跳过)."""
+    """加载目标国家 ipdeny aggregated.zone (本地临时目录缓存 24h, 单国失败跳过)."""
+    if not countries:
+        return CountryCidrIndex()
     base_dir = cache_dir.strip() or os.path.join(tempfile.gettempdir(), "get_gate_ipdeny")
     os.makedirs(base_dir, exist_ok=True)
     now = time.time()
@@ -217,7 +243,6 @@ def load_ipdeny_index(
                         pass
             except Exception as exc:
                 log.info("拉取 ipdeny %s CIDR 失败 (已跳过): %s", cc_u, exc)
-                # 若有过期缓存则降级复用
                 if os.path.exists(cache_path):
                     try:
                         with open(cache_path, "r", encoding="utf-8") as fh:
@@ -233,7 +258,7 @@ def load_ipdeny_index(
 
 
 # ---------------------------------------------------------------------------
-# 2. 5 源解析器 (严格只留 socks5 / http / https)
+# 2. 6 源解析器 (严格只留 socks5 / http / https; 抽样按 md5 确定性排序)
 # ---------------------------------------------------------------------------
 
 
@@ -269,9 +294,9 @@ def parse_proxy_txt_lines(
             continue
 
         label_cc = decl_u
-        if not label_cc and cidr_index is not None:
+        if not label_cc and cidr_index is not None and len(cidr_index) > 0:
             label_cc = cidr_index.lookup(ip) or ""
-            if not label_cc:
+            if allowed_countries and not label_cc:
                 continue
         if allowed_countries and label_cc and label_cc not in allowed_countries:
             continue
@@ -301,9 +326,9 @@ def parse_proxy_txt_lines(
 def parse_monosans_json(
     payload: Any,
     *,
-    allowed_countries: set[str],
+    allowed_countries: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """解析 monosans/proxy-list 的 proxies.json (只留 socks5/http/https 且国家命中目标 9 国)."""
+    """解析 monosans/proxy-list 的 proxies.json (只留 socks5/http/https)."""
     if not isinstance(payload, list):
         return []
     out: list[dict[str, Any]] = []
@@ -355,26 +380,62 @@ def parse_monosans_json(
     return out
 
 
-def _cap_per_country_random(
-    items: list[dict[str, Any]],
-    cap_per_country: int,
+def parse_proxyscrape_v4_json(
+    payload: Any,
     *,
-    rng: random.Random | None = None,
+    allowed_countries: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """对大源按国家随机抽样, 每国最多 cap_per_country 条 (防止 Actions 超时)."""
-    if cap_per_country <= 0:
-        return items
-    by_cc: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for item in items:
-        by_cc[str(item.get("label_country") or "?")].append(item)
-    sampler = rng or random.Random()
-    sampled: list[dict[str, Any]] = []
-    for cc, group in by_cc.items():
-        if len(group) > cap_per_country:
-            sampled.extend(sampler.sample(group, cap_per_country))
-        else:
-            sampled.extend(group)
-    return sampled
+    """解析 proxyscrape v4 JSON API (`proxies[]` 取 protocol/ip/port 与 ip_data.countryCode)."""
+    if isinstance(payload, dict):
+        rows = payload.get("proxies")
+    elif isinstance(payload, list):
+        rows = payload
+    else:
+        return []
+    if not isinstance(rows, list):
+        return []
+
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        proto = str(row.get("protocol") or "").strip().lower()
+        if proto not in ALLOWED_PROTOCOLS:
+            continue
+        ip = str(row.get("ip") or "").strip()
+        try:
+            port = int(row.get("port") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not (1 <= port <= 65535) or not _is_global_ipv4(ip):
+            continue
+
+        ip_data = row.get("ip_data") if isinstance(row.get("ip_data"), dict) else {}
+        label_cc = str(ip_data.get("countryCode") or "").strip().upper()
+        if allowed_countries and label_cc not in allowed_countries:
+            continue
+
+        landing_url = vpntaiwan.build_landing_url(proto, ip, port, "", "")
+        if not landing_url:
+            continue
+
+        out.append(
+            {
+                "node_id": proxy_key(proto, ip, port),
+                "protocol": proto,
+                "host": ip,
+                "port": port,
+                "username": "",
+                "password": "",
+                "link": landing_url,
+                "ip": ip,
+                "reported_asn": checker.parse_asn(ip_data.get("as")),
+                "reported_org": str(ip_data.get("org") or ip_data.get("isp") or "").strip(),
+                "label_country": label_cc or "?",
+                "pool_source": "proxyscrape",
+            }
+        )
+    return out
 
 
 def _stream_lines(url: str, session: requests.Session, timeout: float) -> list[str] | None:
@@ -395,18 +456,67 @@ def _stream_lines(url: str, session: requests.Session, timeout: float) -> list[s
         return None
 
 
+def _discover_proxifly_countries(cfg: Config, session: requests.Session, timeout: float) -> list[str]:
+    """全球模式 (POOL_COUNTRIES=*) 下通过 GitHub contents API 列出 proxifly 国家目录并本地缓存 24h."""
+    cache_dir = cfg.ipdeny_cache_dir.strip() or os.path.join(tempfile.gettempdir(), "get_gate_cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    cache_path = os.path.join(cache_dir, "proxifly_countries.json")
+    now = time.time()
+    if os.path.exists(cache_path):
+        try:
+            if (now - os.path.getmtime(cache_path)) < 24 * 3600:
+                cached = json.loads(open(cache_path, "r", encoding="utf-8").read())
+                if isinstance(cached, list) and cached:
+                    return [str(c).upper() for c in cached]
+        except Exception:
+            pass
+
+    try:
+        resp = session.get(PROXIFLY_COUNTRIES_API, timeout=min(30.0, timeout), headers=_github_headers(cfg))
+        if resp.status_code == 200:
+            entries = resp.json()
+            if isinstance(entries, list):
+                ccs = sorted(
+                    {
+                        str(ent.get("name") or "").strip().upper()
+                        for ent in entries
+                        if isinstance(ent, dict)
+                        and ent.get("type") == "dir"
+                        and len(str(ent.get("name") or "").strip()) == 2
+                    }
+                )
+                if ccs:
+                    try:
+                        with open(cache_path, "w", encoding="utf-8") as fh:
+                            json.dump(ccs, fh)
+                    except Exception:
+                        pass
+                    return ccs
+    except Exception as exc:
+        log.info("列出 proxifly 国家目录失败 (%s), 将回退", exc)
+
+    if os.path.exists(cache_path):
+        try:
+            cached = json.loads(open(cache_path, "r", encoding="utf-8").read())
+            if isinstance(cached, list) and cached:
+                return [str(c).upper() for c in cached]
+        except Exception:
+            pass
+    return []
+
+
 def fetch_all_sources(
     cfg: Config,
     session: requests.Session,
     cidr_index: CountryCidrIndex | None = None,
 ) -> list[dict[str, Any]]:
-    """按开关拉取 5 个源, 无标签源按 ipdeny 9 国 CIDR 过滤并抽样, 按 (协议, ip, port) 去重."""
-    target_countries = [c.upper() for c in (cfg.resi_pool_countries or list(DEFAULT_COUNTRIES))]
-    allowed_set = set(target_countries)
+    """按开关拉取各源, 每源按 md5(协议://ip:port) 确定性抽样至 POOL_SAMPLE_CAP, 再按 (协议, ip, port) 去重."""
+    target_countries = [c.upper() for c in (cfg.pool_countries or [])]
+    allowed_set = set(target_countries)  # 空集合表示全球 '*'
     timeout = cfg.resi_pool_source_timeout
     sample_cap = cfg.pool_sample_cap
 
-    need_cidr = cfg.enable_trio666 or cfg.enable_dpangestuw or cfg.enable_gfpcom
+    need_cidr = bool(allowed_set) and (cfg.enable_trio666 or cfg.enable_dpangestuw or cfg.enable_gfpcom)
     if need_cidr and cidr_index is None:
         cidr_index = load_ipdeny_index(
             target_countries,
@@ -417,19 +527,37 @@ def fetch_all_sources(
 
     raw_items: list[dict[str, Any]] = []
 
-    # 1. proxifly 9 国 data.txt (默认开)
+    # 1. proxifly 国家文件 (默认开)
     if cfg.enable_proxifly:
-        for cc in target_countries:
-            lines = _stream_lines(PROXIFLY_TXT_TEMPLATE.format(cc=cc), session, timeout)
+        pf_items: list[dict[str, Any]] = []
+        pf_ccs = target_countries or _discover_proxifly_countries(cfg, session, timeout)
+        if pf_ccs:
+            def _fetch_pf_cc(cc: str) -> list[dict[str, Any]]:
+                lines = _stream_lines(PROXIFLY_TXT_TEMPLATE.format(cc=cc), session, timeout)
+                if not lines:
+                    return []
+                return parse_proxy_txt_lines(
+                    lines,
+                    source_name="proxifly",
+                    declared_country=cc,
+                    allowed_countries=allowed_set or None,
+                )
+
+            with ThreadPoolExecutor(max_workers=min(12, max(1, len(pf_ccs)))) as ex:
+                for chunk in ex.map(_fetch_pf_cc, pf_ccs):
+                    pf_items.extend(chunk)
+        else:
+            # 仅当 GitHub 目录列表不可用时回退 all/data.txt
+            lines = _stream_lines(PROXIFLY_ALL_TXT_URL, session, timeout)
             if lines:
-                raw_items.extend(
+                pf_items.extend(
                     parse_proxy_txt_lines(
                         lines,
                         source_name="proxifly",
-                        declared_country=cc,
-                        allowed_countries=allowed_set,
+                        allowed_countries=allowed_set or None,
                     )
                 )
+        raw_items.extend(sample_deterministic_md5(pf_items, sample_cap))
 
     # 2. monosans proxies.json (默认开)
     if cfg.enable_monosans:
@@ -440,13 +568,30 @@ def fetch_all_sources(
                 headers={"User-Agent": "Mozilla/5.0 (compatible; gate-checker/2.0)"},
             )
             if resp.status_code == 200:
-                raw_items.extend(parse_monosans_json(resp.json(), allowed_countries=allowed_set))
+                mono_items = parse_monosans_json(resp.json(), allowed_countries=allowed_set or None)
+                raw_items.extend(sample_deterministic_md5(mono_items, sample_cap))
             else:
                 log.info("monosans 返回 HTTP %s (已跳过)", resp.status_code)
         except Exception as exc:
             log.info("拉取 monosans 失败 (已跳过): %s: %s", type(exc).__name__, exc)
 
-    # 3. trio666/proxy-checker (默认开, 抽样上限 POOL_SAMPLE_CAP/国)
+    # 3. proxyscrape v4 API (默认开)
+    if cfg.enable_proxyscrape:
+        try:
+            resp = session.get(
+                PROXYSCRAPE_V4_URL,
+                timeout=timeout,
+                headers={"User-Agent": "Mozilla/5.0 (compatible; gate-checker/2.0)"},
+            )
+            if resp.status_code == 200:
+                ps_items = parse_proxyscrape_v4_json(resp.json(), allowed_countries=allowed_set or None)
+                raw_items.extend(sample_deterministic_md5(ps_items, sample_cap))
+            else:
+                log.info("proxyscrape 返回 HTTP %s (已跳过)", resp.status_code)
+        except Exception as exc:
+            log.info("拉取 proxyscrape 失败 (已跳过): %s: %s", type(exc).__name__, exc)
+
+    # 4. trio666/proxy-checker (默认关, ENABLE_TRIO666=1 开启)
     if cfg.enable_trio666:
         trio_items: list[dict[str, Any]] = []
         for default_proto, url in TRIO666_URLS:
@@ -457,13 +602,13 @@ def fetch_all_sources(
                         lines,
                         source_name="trio666",
                         default_scheme=default_proto,
-                        cidr_index=cidr_index,
-                        allowed_countries=allowed_set,
+                        cidr_index=cidr_index if allowed_set else None,
+                        allowed_countries=allowed_set or None,
                     )
                 )
-        raw_items.extend(_cap_per_country_random(trio_items, sample_cap))
+        raw_items.extend(sample_deterministic_md5(trio_items, sample_cap))
 
-    # 4. dpangestuw/Free-Proxy (默认开)
+    # 5. dpangestuw/Free-Proxy (默认关, ENABLE_DPANGESTUW=1 开启)
     if cfg.enable_dpangestuw:
         dp_items: list[dict[str, Any]] = []
         for default_proto, url in DPANGESTUW_URLS:
@@ -474,13 +619,13 @@ def fetch_all_sources(
                         lines,
                         source_name="dpangestuw",
                         default_scheme=default_proto,
-                        cidr_index=cidr_index,
-                        allowed_countries=allowed_set,
+                        cidr_index=cidr_index if allowed_set else None,
+                        allowed_countries=allowed_set or None,
                     )
                 )
-        raw_items.extend(_cap_per_country_random(dp_items, sample_cap))
+        raw_items.extend(sample_deterministic_md5(dp_items, sample_cap))
 
-    # 5. gfpcom/free-proxy-list wiki http.txt (默认关, ENABLE_GFPCOM=1 开启, 约 55 万行流式过滤 + 抽样)
+    # 6. gfpcom/free-proxy-list wiki http.txt (默认关, ENABLE_GFPCOM=1 开启)
     if cfg.enable_gfpcom:
         lines = _stream_lines(GFPCOM_HTTP_URL, session, timeout)
         if lines:
@@ -488,14 +633,14 @@ def fetch_all_sources(
                 lines,
                 source_name="gfpcom",
                 default_scheme="http",
-                cidr_index=cidr_index,
-                allowed_countries=allowed_set,
+                cidr_index=cidr_index if allowed_set else None,
+                allowed_countries=allowed_set or None,
             )
-            raw_items.extend(_cap_per_country_random(gfp_items, sample_cap))
+            raw_items.extend(sample_deterministic_md5(gfp_items, sample_cap))
 
-    # 按 (协议, ip, port) 去重, 优先保留 monosans / proxifly 等带国家标签的源记录
-    source_rank = {"monosans": 0, "proxifly": 1, "dpangestuw": 2, "trio666": 3, "gfpcom": 4}
-    raw_items.sort(key=lambda x: source_rank.get(str(x.get("pool_source") or ""), 9))
+    # 按 (协议, ip, port) 去重, 优先保留标签准确率更高的源记录
+    source_rank = {"monosans": 0, "proxyscrape": 1, "proxifly": 2, "dpangestuw": 3, "trio666": 4, "gfpcom": 5}
+    raw_items.sort(key=lambda x: (source_rank.get(str(x.get("pool_source") or ""), 9), sample_md5_key(x)))
     deduped: dict[tuple[str, str, int], dict[str, Any]] = {}
     for item in raw_items:
         key = (str(item["protocol"]), str(item["host"]), int(item["port"]))
@@ -668,7 +813,6 @@ async def https_get_via_proxy(
 
     try:
         if proto == "https":
-            # 代理本身为 HTTPS 代理: 外层 TLS 到代理 (仅用于代理隧道), 内层对目标站严格校验权威证书
             outer_ctx = ssl.create_default_context(cafile=certifi.where())
             outer_ctx.check_hostname = False
             outer_ctx.verify_mode = ssl.CERT_NONE
@@ -686,7 +830,6 @@ async def https_get_via_proxy(
         else:
             return {"ok": False, "status": 0, "body": "", "cert_error": False, "error": f"unsupported proto {proto}"}
 
-        # 对目标 HTTPS 站点执行严格 TLS 握手与证书校验 (禁止 MITM!)
         await asyncio.wait_for(
             writer.start_tls(
                 ctx,
@@ -754,7 +897,7 @@ async def https_get_via_proxy(
 
 
 def parse_cf_trace(body: str) -> tuple[str | None, str | None]:
-    """解析 https://www.cloudflare.com/cdn-cgi/trace 的 ip= 与 loc=."""
+    """解析 https://www.cloudflare.com/cdn-cgi/trace 的 ip= 与 loc= (loc=T1 为 Tor 出口, 调用方丢弃)."""
     ip_val: str | None = None
     loc_val: str | None = None
     for line in (body or "").splitlines():
@@ -767,13 +910,17 @@ def parse_cf_trace(body: str) -> tuple[str | None, str | None]:
     return ip_val, loc_val
 
 
+def is_tor_exit_loc(loc: str | None) -> bool:
+    return (loc or "").strip().upper() == "T1"
+
+
 async def exit_test_batch_async(
     candidates: list[dict[str, Any]],
     *,
     timeout: float = 30.0,
     concurrency: int = 50,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """阶段 2: 经代理并发请求 cloudflare.com/cdn-cgi/trace (严格证书校验, 超时 >=30s, 并发 <=60).
+    """阶段 2: 经代理并发请求 cloudflare.com/cdn-cgi/trace (严格证书校验, >=30s, <=60 并发, 丢弃 loc=T1).
 
     返回 (passed_candidates, cert_error_candidates).
     """
@@ -806,6 +953,8 @@ async def exit_test_batch_async(
             continue
         if res.get("status") == 200:
             trace_ip, trace_loc = parse_cf_trace(res.get("body", ""))
+            if is_tor_exit_loc(trace_loc):
+                continue
             if trace_ip:
                 enriched = dict(cand)
                 enriched["trace_exit_ip"] = trace_ip
@@ -834,7 +983,7 @@ async def check_ai_sites_batch_async(
     timeout: float = 20.0,
     concurrency: int = 12,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """可选 AI 三站首页检测 (不登录, 严格证书校验, 仅淘汰明确封区或证书异常节点)."""
+    """可选 AI 三站首页检测 (不登录, 严格证书校验, 对所有国家统一执行; 仅淘汰明确封区或证书异常节点)."""
     if not nodes:
         return [], []
     sem = asyncio.Semaphore(max(1, concurrency))
@@ -880,7 +1029,7 @@ async def check_ai_sites_batch_async(
 
 
 # ---------------------------------------------------------------------------
-# 4. 完整 5 源统一住宅池主流程
+# 4. 开放代理家宽判定辅助与全球 Worker 落地池主流程
 # ---------------------------------------------------------------------------
 
 
@@ -920,10 +1069,8 @@ def reconcile_open_residential_proxy(
 ) -> bool:
     """开放家宽代理 (如菲律宾 PLDT AS9299) 仅因 proxy=True 触发多源 dc_votes 时纠偏为 residential.
 
-    严格边界:
-      - 必须命中白名单家宽 ASN (且不在 BAD_ASNS / extra_bad_asns)
-      - 任何源只要报 hosting/datacenter/education 或 rDNS 命中机房/学术网, 绝不放行
-      - 明确 abuser 标记或 Scamalytics 高欺诈分不会被压低
+    注: 最终是否属于'纯净节点'仍严格由 purity.evaluate_pure_node(node, max_fraud=POOL_MAX_FRAUD)
+    独立校验 ipapi.is 的 is_proxy / is_vpn / is_tor / is_abuser 标记!
     """
     if not vpntaiwan.is_residential_whitelist_asn(exit_asn, extra_bad_asns):
         return False
@@ -939,8 +1086,6 @@ def reconcile_open_residential_proxy(
             isinstance(sources.get(k), dict) and bool(sources[k].get("proxy"))
             for k in ("ip_api", "ipapi_is", "ipinfo")
         )
-        # 若因开放代理的 proxy=True 被拉高 signal_fraud (68-92) 或误标 datacenter,
-        # 在确认零 hosting/datacenter/abuser 的前提下按开放家宽口径重算欺诈分 (高 Scamalytics 仍保留高分)
         scam = pur.get("scamalytics")
         if pur.get("network_type") == "datacenter" or proxy_flagged:
             base_signal = 24.0
@@ -954,6 +1099,42 @@ def reconcile_open_residential_proxy(
     return True
 
 
+def _classify_pool_exit(
+    item: dict[str, Any],
+    exit_asn: int | None,
+    exit_rdns: str | None,
+    extra_bad_asns: frozenset[int],
+) -> str:
+    """严格白名单家宽判定 (不再'非机房即家宽'):
+    - 命中 BAD_ASNS / extra_bad_asns / 机房 rDNS / 明确 hosting -> datacenter
+    - 命中 RESI_ASNS (且无 hosting) 或家宽 rDNS 加分模式 -> residential
+    - 其余 -> unknown
+    """
+    if exit_asn is not None and (exit_asn in checker.BAD_ASNS or exit_asn in extra_bad_asns):
+        return "datacenter"
+    has_hosting, _ = _has_true_hosting_or_abuser(item, exit_rdns)
+    if has_hosting:
+        return "datacenter"
+    if vpntaiwan.is_residential_whitelist_asn(exit_asn, extra_bad_asns):
+        reconcile_open_residential_proxy(item, exit_asn, exit_rdns, extra_bad_asns)
+        return "residential"
+    if has_rdns_bonus(exit_rdns):
+        return "residential"
+    exit_info = item.get("exit") if isinstance(item.get("exit"), dict) else {}
+    pur = item.get("purity") if isinstance(item.get("purity"), dict) else {}
+    cls = checker.classify_network(
+        "",
+        exit_info.get("org") or pur.get("org"),
+        exit_info.get("is_datacenter"),
+        asn=exit_asn,
+        rdns=exit_rdns,
+        flags=pur.get("sources") if isinstance(pur.get("sources"), dict) else None,
+    )
+    if cls == "datacenter":
+        return "datacenter"
+    return "unknown"
+
+
 def collect_and_verify(
     cfg: Config,
     session: requests.Session,
@@ -963,10 +1144,10 @@ def collect_and_verify(
     now: int | None = None,
     cidr_index: CountryCidrIndex | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """5 源住宅代理池主入口.
+    """全球免费 Worker 落地池主入口.
 
     - ENABLE_RESI_POOL=0 时直接返回 ([], prev) 零侵入
-    - 源失败或本轮住宅为 0 时保留上一轮有效住宅节点 (不清空 nodes.txt)
+    - 任一源失败不影响整体; 本轮发布为 0 时保留上一轮有效节点不清空
     """
     prev = dict(previous_state) if isinstance(previous_state, dict) else {}
     history: dict[str, dict[str, Any]] = {
@@ -982,10 +1163,16 @@ def collect_and_verify(
         log.info("ENABLE_RESI_POOL=1 但未配置 CHECK_WORKER / CHECK_WORKER_BASE, 跳过本轮验证")
         return list(previous_published_nodes or []), prev
 
-    target_countries = [c.upper() for c in (cfg.resi_pool_countries or list(DEFAULT_COUNTRIES))]
-    allowed_cc = set(target_countries)
+    target_countries = [c.upper() for c in (cfg.pool_countries or [])]
+    allowed_cc = set(target_countries)  # 空表示全球 '*'
 
-    # 1. 拉取 5 个来源并合并上一轮已发布 / 待二次确认的活跃节点 (确保每轮重测, 失败 1 次即下线!)
+    prev_pub_by_id: dict[str, dict[str, Any]] = {
+        str(n.get("node_id") or ""): dict(n)
+        for n in (previous_published_nodes or [])
+        if isinstance(n, dict) and n.get("node_id")
+    }
+
+    # 1. 拉取全部已启用源并合并上一轮已发布 / 待二次确认的活跃节点
     fetched = fetch_all_sources(cfg, session, cidr_index=cidr_index)
     by_nid: dict[str, dict[str, Any]] = {str(c["node_id"]): c for c in fetched}
 
@@ -1025,6 +1212,7 @@ def collect_and_verify(
             "exit_ok": 0,
             "worker_ok": 0,
             "resi": 0,
+            "pure": 0,
             "label_match": 0,
             "published": 0,
         }
@@ -1044,7 +1232,7 @@ def collect_and_verify(
     for c in tcp_open:
         matrix[(c["pool_source"], c["label_country"])]["tcp_open"] += 1
 
-    # 3. 阶段 2: 经代理请求 https://www.cloudflare.com/cdn-cgi/trace (严格证书校验, >=30s, <=60 并发)
+    # 3. 阶段 2: 经代理请求 cloudflare.com/cdn-cgi/trace (严格证书校验, >=30s, <=60 并发, 丢弃 loc=T1)
     exit_passed, cert_bad_trace = asyncio.run(
         exit_test_batch_async(
             tcp_open,
@@ -1061,13 +1249,13 @@ def collect_and_verify(
             now=ts_now,
             cert_error=True,
             min_confirm_gap_sec=cfg.resi_pool_min_confirm_gap_sec,
+            window_hours=cfg.stability_window_hours,
+            drop_fails=cfg.pool_drop_fails,
         )
     for c in exit_passed:
         matrix[(c["pool_source"], c["label_country"])]["exit_ok"] += 1
 
-    # 4. 阶段 3: 调用自有 Worker 全链复测 (`{CHECK_WORKER_BASE}/check?{proto}={host:port}`)
-    # 免费住宅代理 (尤其 PH/TR) 响应常在 5~10s, 不应套用 SSTP 的 5600ms/1200ms 抖动门槛与单轮双采样;
-    # 稳定性由下方跨轮 "连续 2 次且间隔 >=10min" + "失败 1 次即下线" 严格把关.
+    # 4. 阶段 3: Worker 全链复测 (`{CHECK_WORKER_BASE}/check?{proto}={host:port}`)
     worker_cfg = replace(
         cfg,
         check_samples=1,
@@ -1075,26 +1263,34 @@ def collect_and_verify(
         check_timeout=max(cfg.check_timeout, 25.0),
         max_worker_latency_ms=max(cfg.max_worker_latency_ms, 10000),
         max_jitter_ms=0,
+        purity_max_new=max(cfg.purity_max_new, 160),
     )
     worker_results = checker.check_all(exit_passed, session, worker_cfg) if exit_passed else []
     checker.filter_usable_results(worker_results, {}, worker_cfg)
 
-    # 仅对 Worker 通过且 ASN 未命中已知机房黑名单/符合白名单(或 ASN 缺失待补查)的候选调用 purity.annotate,
-    # 避免 80+ 机房代理耗尽 purity_max_new / ipapi.is 额度而挤掉 PH/TR/TW 等真家宽!
+    # 优先对白名单家宽 ASN / ASN 缺失节点标注纯净度; fill 模式也给其他通过 Worker 的候选补标纯净度
     purity_targets: list[dict[str, Any]] = []
+    fill_purity_targets: list[dict[str, Any]] = []
     for item in worker_results:
         if not item.get("success"):
             continue
         ex = item.get("exit") or {}
         if not ex.get("ip"):
             continue
+        ex_cc = str(ex.get("country_code") or item.get("trace_exit_loc") or "").strip().upper()
+        if ex_cc in ("CN", "T1"):
+            continue
         ex_asn = checker.parse_asn(ex.get("asn"))
         if ex_asn is None or vpntaiwan.is_residential_whitelist_asn(ex_asn, cfg.extra_bad_asns):
             purity_targets.append(item)
-    if purity_targets:
-        purity.annotate(purity_targets, [], worker_cfg)
+        elif cfg.pool_country_fill == "fill":
+            fill_purity_targets.append(item)
 
-    resi_candidates: list[dict[str, Any]] = []
+    annotate_list = purity_targets + fill_purity_targets
+    if annotate_list:
+        purity.annotate(annotate_list, list(previous_published_nodes or []), worker_cfg)
+
+    verified_candidates: list[dict[str, Any]] = []
     worker_ok_ids: set[str] = set()
     for item in worker_results:
         src = str(item.get("pool_source") or "?")
@@ -1105,52 +1301,85 @@ def collect_and_verify(
         exit_ip = str(exit_info.get("ip") or "").strip()
         if not exit_ip:
             continue
+        exit_cc = str(exit_info.get("country_code") or item.get("trace_exit_loc") or "").strip().upper()
+        if is_tor_exit_loc(exit_cc) or exit_cc == "CN":
+            continue
+
         worker_ok_ids.add(item["node_id"])
         matrix[(src, lbl_cc)]["worker_ok"] += 1
 
         purity_info = item.get("purity") or {}
         exit_asn = checker.parse_asn(exit_info.get("asn") or purity_info.get("asn"))
         exit_rdns = purity_info.get("rdns") or checker.lookup_rdns(exit_ip, cfg.rdns_timeout)
-        exit_cc = str(exit_info.get("country_code") or item.get("trace_exit_loc") or "").strip().upper()
         if not exit_cc and exit_asn in checker.TW_RESI_ASNS:
             exit_cc = "TW"
-        country_match = bool(exit_cc and lbl_cc and exit_cc == lbl_cc)
+        if not exit_cc:
+            ip_api_src = (purity_info.get("sources") or {}).get("ip_api") if isinstance(purity_info.get("sources"), dict) else None
+            if isinstance(ip_api_src, dict):
+                exit_cc = str(ip_api_src.get("country_code") or "").strip().upper()
+        if not exit_cc or exit_cc in ("CN", "T1"):
+            continue
+
+        country_match = bool(exit_cc and lbl_cc and lbl_cc != "?" and exit_cc == lbl_cc)
         if country_match:
             matrix[(src, lbl_cc)]["label_match"] += 1
 
-        # 严格家宽 ASN 白名单判定 (命中 BAD_ASNS / 非白名单一律拒绝, 绝不"非机房即家宽"!)
-        if not vpntaiwan.is_residential_whitelist_asn(exit_asn, cfg.extra_bad_asns):
-            continue
-        if not reconcile_open_residential_proxy(item, exit_asn, exit_rdns, cfg.extra_bad_asns):
-            continue
         if allowed_cc and exit_cc not in allowed_cc:
             continue
-        fraud = purity.effective_fraud(item)
-        if cfg.max_fraud_score > 0 and isinstance(fraud, (int, float)) and fraud > cfg.max_fraud_score:
-            continue
+
+        # 严格家宽判定 (绝不"非机房即家宽", 云厂商直接 datacenter)
+        net_kind = _classify_pool_exit(item, exit_asn, exit_rdns, cfg.extra_bad_asns)
+        item["residential"] = net_kind
+        item["quality_100"] = purity.quality_score_100(item)
+        item["quality"] = purity.quality_score(item)
+
+        pure_eval = purity.evaluate_pure_node(item, max_fraud=cfg.pool_max_fraud)
+        is_pure = bool(pure_eval["is_pure"])
+        flags_checked = bool(pure_eval["flags_checked"])
+        ipapi_flags = dict(pure_eval["ipapi_flags"])
+        fraud_val = purity.effective_fraud(item)
+
+        if net_kind == "residential":
+            matrix[(src, exit_cc)]["resi"] += 1
+        if is_pure:
+            matrix[(src, exit_cc)]["pure"] += 1
+
+        # pure 模式下只留纯净节点; fill 模式下还允许 fraud <= MAX_FRAUD_SCORE 的非纯净节点进入候选
+        if cfg.pool_country_fill != "fill":
+            if not is_pure:
+                continue
+        else:
+            if not is_pure:
+                if cfg.max_fraud_score > 0 and isinstance(fraud_val, (int, float)) and fraud_val > cfg.max_fraud_score:
+                    continue
 
         bonus = has_rdns_bonus(exit_rdns)
         item["country_code"] = exit_cc
-        item["country"] = _COUNTRY_NAME.get(exit_cc, exit_info.get("country") or exit_cc)
+        item["exit_country"] = exit_cc
+        item["country"] = output.COUNTRY_ZH.get(exit_cc, exit_info.get("country") or exit_cc)
         item["exit_ip"] = exit_ip
         item["exit_asn"] = exit_asn
         item["exit_rdns"] = exit_rdns
         item["rdns_bonus"] = bonus
         item["label_country"] = lbl_cc
         item["country_match"] = country_match
+        item["fraud"] = fraud_val
+        item["is_pure"] = is_pure
+        item["flags_checked"] = flags_checked
+        item["ipapi_flags"] = ipapi_flags
+        item["is_fill"] = False
         item["source"] = f"resi_pool:{src}"
         item["source_type"] = "resi_pool"
         item["source_label"] = "公开免费代理，非自有节点"
         item["public_subscription"] = True
         if bonus and isinstance(item.get("quality_100"), (int, float)):
             item["quality_100"] = min(100, int(item["quality_100"]) + 5)
-        resi_candidates.append(item)
-        matrix[(src, exit_cc)]["resi"] += 1
+        verified_candidates.append(item)
 
-    # 5. 可选 AI 三站检测 (SITE_CHECK=1, 严格证书校验, CF 挑战页只记录不淘汰, 明确封区才淘汰)
-    if cfg.site_check and resi_candidates:
-        resi_candidates, cert_bad_site = asyncio.run(
-            check_ai_sites_batch_async(resi_candidates, timeout=cfg.site_check_timeout)
+    # 5. 可选 AI 三站检测 (SITE_CHECK=1, 对所有国家统一执行, CF 挑战页只记录不淘汰, 明确封区才淘汰)
+    if cfg.site_check and verified_candidates:
+        verified_candidates, cert_bad_site = asyncio.run(
+            check_ai_sites_batch_async(verified_candidates, timeout=cfg.site_check_timeout)
         )
         for c in cert_bad_site:
             cert_bad_ids.add(c["node_id"])
@@ -1161,38 +1390,47 @@ def collect_and_verify(
                 now=ts_now,
                 cert_error=True,
                 min_confirm_gap_sec=cfg.resi_pool_min_confirm_gap_sec,
+                window_hours=cfg.stability_window_hours,
+                drop_fails=cfg.pool_drop_fails,
             )
 
-    passed_resi_by_id = {c["node_id"]: c for c in resi_candidates}
+    passed_by_id = {c["node_id"]: c for c in verified_candidates}
 
-    # 6. 更新发布状态机 (连续 2 次且间隔 >=10min 发布; 已发布/待确认节点失败 1 次即刻下线!)
+    # 6. 更新发布状态机 (连续 2 次且 >=10min 发布; 出口 IP 变化重置计时; POOL_DROP_FAILS 容错下线)
     tracked_ids = {str(c.get("node_id") or "") for c in prev_tracked if c.get("node_id")}
-    to_record_ids = (set(passed_resi_by_id.keys()) | tracked_ids | worker_ok_ids) - cert_bad_ids
-    # 对于在本次预筛里连 TCP 都挂掉的先前已发布/待确认节点, 也必须记 1 次失败以立即下线
+    to_record_ids = (set(passed_by_id.keys()) | tracked_ids | worker_ok_ids) - cert_bad_ids
     for nid in tracked_ids - tcp_open_ids - cert_bad_ids:
         to_record_ids.add(nid)
 
     published_all: list[dict[str, Any]] = []
     pending_next: list[dict[str, Any]] = []
+    source_uptimes: dict[str, list[float]] = defaultdict(list)
 
     for nid in to_record_ids:
-        node = passed_resi_by_id.get(nid)
+        node = passed_by_id.get(nid)
         ok_flag = node is not None
+        ex_ip = str(node.get("exit_ip") or "") if node is not None else ""
         rec = state.record_resi_pool_outcome(
             history,
             nid,
             ok=ok_flag,
             now=ts_now,
             cert_error=False,
+            exit_ip=ex_ip,
             min_confirm_gap_sec=cfg.resi_pool_min_confirm_gap_sec,
+            window_hours=cfg.stability_window_hours,
+            drop_fails=cfg.pool_drop_fails,
         )
         if node is not None:
-            node["resi_pool_uptime_24"] = rec["uptime_24"]
+            node["uptime_ratio"] = rec["uptime_ratio"]
+            node["alive_hours"] = rec["alive_hours"]
+            node["resi_pool_uptime_24"] = rec["uptime_ratio"]
             node["resi_pool_consecutive_ok"] = rec["consecutive_ok"]
+            node["was_published"] = bool(rec.get("was_published"))
+            source_uptimes[str(node.get("pool_source") or "?")].append(float(rec["uptime_ratio"]))
             if rec.get("published"):
                 published_all.append(node)
             else:
-                # 第 1 次通过 (或间隔不足 10 分钟), 记入 pending 等下一轮二次确认
                 pending_next.append(
                     {
                         "node_id": nid,
@@ -1205,64 +1443,77 @@ def collect_and_verify(
                         "pool_source": node["pool_source"],
                     }
                 )
+        elif rec.get("published") and nid in prev_pub_by_id:
+            # 长寿老节点 (alive_hours >= 24) 首次单次失败宽限: 本轮暂保留
+            grace_node = dict(prev_pub_by_id[nid])
+            grace_node["uptime_ratio"] = rec["uptime_ratio"]
+            grace_node["alive_hours"] = rec["alive_hours"]
+            grace_node["resi_pool_uptime_24"] = rec["uptime_ratio"]
+            grace_node["was_published"] = True
+            grace_node["grace_retained"] = True
+            published_all.append(grace_node)
 
-    # 7. 统一排序 + 每国上限 RESI_POOL_MAX_PER_COUNTRY=3 + 总上限 RESI_POOL_MAX_TOTAL=12
-    published_all.sort(
-        key=lambda n: (
-            purity.effective_fraud(n) if purity.effective_fraud(n) is not None else 999,
-            -(int(n.get("quality") or 0)),
-            0 if n.get("rdns_bonus") else 1,
-            int(n.get("worker_latency_ms") or 99999),
-        )
+    # 7. 纯净优先 + 老节点防挤占 (POOL_STICKY) + 国家点亮 (POOL_COUNTRY_FILL) + 上限截断
+    selected, sel_stats = output.select_pool_nodes(
+        published_all,
+        max_per_country=cfg.resi_pool_max_per_country,
+        max_total=cfg.resi_pool_max_total,
+        fill_mode=cfg.pool_country_fill,
+        fill_per_country=cfg.pool_fill_per_country,
+        max_fraud_fill=cfg.max_fraud_score,
+        sticky=cfg.pool_sticky,
+        prefer_countries=cfg.prefer_countries,
     )
-    selected: list[dict[str, Any]] = []
-    per_cc_counts: dict[str, int] = defaultdict(int)
-    max_per_cc = max(1, cfg.resi_pool_max_per_country)
-    max_total = max(1, cfg.resi_pool_max_total)
-    for node in published_all:
+    for node in selected:
         cc = str(node.get("country_code") or "?").upper()
-        if per_cc_counts[cc] >= max_per_cc:
-            continue
-        selected.append(node)
-        per_cc_counts[cc] += 1
         matrix[(str(node.get("pool_source") or "?"), cc)]["published"] += 1
-        if len(selected) >= max_total:
-            break
 
-    # 若本轮住宅池产出为 0, 保留上一次有效的住宅行不清空 (仅当源异常或本轮全为待二次确认时保底)
+    # 若本轮产出为 0, 保留上一次有效的节点不清空
     carried_over = 0
     if not selected and previous_published_nodes:
-        # 仅保留未被本轮证书异常拉黑的上一轮有效住宅节点
-        retained = [
-            dict(n, carried_over=True)
-            for n in previous_published_nodes
-            if str(n.get("node_id") or "") not in cert_bad_ids
-        ][:max_total]
+        retained = []
+        for old_n in previous_published_nodes:
+            nid = str(old_n.get("node_id") or "")
+            if nid in cert_bad_ids:
+                continue
+            if cfg.pool_country_fill == "pure" and old_n.get("is_pure") is False:
+                continue
+            retained.append(dict(old_n, carried_over=True))
+        retained = retained[: max(1, cfg.resi_pool_max_total)]
         if retained:
             selected = retained
             carried_over = len(retained)
-            log.info("本轮住宅池新发布为 0, 保留上一轮有效的 %d 个住宅节点 (不清空 nodes.txt)", carried_over)
+            log.info("本轮代理池新发布为 0, 保留上一轮有效的 %d 个节点 (不清空 nodes.txt)", carried_over)
 
-    # 8. 按 "来源 × 国家" 打印完整验收日志
+    # 8. 完整验收日志: 来源 × 国家矩阵 + 各源纯净/可用率中位数/老节点保留与替换/fill 统计
     log.info(
-        "5源住宅池总览: 候选=%d (跳过黑名单=%d) | TCP开放=%d | 出口测试=%d (证书异常拉黑=%d) | Worker通过=%d | 家宽通过=%d | 待确认=%d | 最终发布=%d%s",
+        "全球 Worker 落地池总览 (mode=%s, sticky=%d, max_fraud=%d): 候选=%d (黑名单跳过=%d) | "
+        "TCP开=%d | 出口通=%d (证书异常=%d) | Worker通=%d | 通过评估=%d | 待确认=%d | "
+        "最终发布=%d (纯净=%d, fill=%d, 保留老节点=%d, 替换老节点=%d)%s",
+        cfg.pool_country_fill,
+        1 if cfg.pool_sticky else 0,
+        cfg.pool_max_fraud,
         len(candidates),
         blacklisted_skip,
         len(tcp_open),
         len(exit_passed),
         len(cert_bad_ids),
         len(worker_ok_ids),
-        len(resi_candidates),
+        len(verified_candidates),
         len(pending_next),
         len(selected),
-        f" (含保留上轮 {carried_over})" if carried_over else "",
+        sel_stats["pure_count"],
+        sel_stats["fill_count"],
+        sel_stats["retained_old"],
+        sel_stats["replaced_old"],
+        f" (保留上轮 {carried_over})" if carried_over else "",
     )
     for (src, cc), m in sorted(matrix.items()):
         if not any(m.values()):
             continue
         match_rate = f"{(m['label_match'] / m['worker_ok'] * 100):.0f}%" if m["worker_ok"] > 0 else "-"
         log.info(
-            "  [%s × %s] 候选=%d | TCP开=%d | 出口通=%d | Worker通=%d | 住宅=%d | 标签一致率=%s | 发布=%d",
+            "  [%s × %s] 候选=%d | TCP开=%d | 出口通=%d | Worker通=%d | 住宅=%d | 纯净=%d | 标签一致率=%s | 发布=%d",
             src,
             cc,
             m["candidates"],
@@ -1270,18 +1521,59 @@ def collect_and_verify(
             m["exit_ok"],
             m["worker_ok"],
             m["resi"],
+            m["pure"],
             match_rate,
             m["published"],
         )
 
-    # 清理 7 天未见历史
+    # 按来源汇总打印纯净数、uptime_ratio 中位数、老节点保留/替换、fill 节点数
+    by_src_summary: dict[str, dict[str, Any]] = {}
+    all_srcs = sorted({src for src, _ in matrix.keys()} | {str(n.get("pool_source") or "?") for n in selected})
+    for src in all_srcs:
+        pure_cnt = sum(m["pure"] for (s, _), m in matrix.items() if s == src)
+        ups = source_uptimes.get(src) or []
+        med_up = round(statistics.median(ups), 3) if ups else None
+        src_sel = [n for n in selected if str(n.get("pool_source") or "?") == src]
+        src_pub_all = [n for n in published_all if str(n.get("pool_source") or "?") == src]
+        src_sel_ids = {str(n.get("node_id") or "") for n in src_sel}
+        src_ret = sum(1 for n in src_sel if n.get("was_published"))
+        src_rep = sum(1 for n in src_pub_all if n.get("was_published") and str(n.get("node_id") or "") not in src_sel_ids)
+        src_fill = sum(1 for n in src_sel if n.get("is_fill"))
+        by_src_summary[src] = {
+            "pure": pure_cnt,
+            "median_uptime_ratio": med_up,
+            "retained_old": src_ret,
+            "replaced_old": src_rep,
+            "fill": src_fill,
+            "published": len(src_sel),
+        }
+        log.info(
+            "  [源汇总:%s] 纯净=%d | uptime中位数=%s | 老节点保留=%d / 被替换=%d | fill=%d | 发布=%d",
+            src,
+            pure_cnt,
+            f"{med_up:.1%}" if med_up is not None else "-",
+            src_ret,
+            src_rep,
+            src_fill,
+            len(src_sel),
+        )
+
+    # 清理过期历史
     cutoff = ts_now - cfg.stats_ttl_days * 24 * 3600
     for k in [key for key, val in history.items() if int(val.get("last") or 0) < cutoff]:
         history.pop(k, None)
 
     new_state = {
         "last_run_ts": ts_now,
-        "pending": [p for p in pending_next if p.get("link")][:60],
+        "pending": [p for p in pending_next if p.get("link")][:120],
         "history": history,
+        "summary": {
+            "mode": cfg.pool_country_fill,
+            "pure_published": sel_stats["pure_count"],
+            "fill_published": sel_stats["fill_count"],
+            "retained_old": sel_stats["retained_old"],
+            "replaced_old": sel_stats["replaced_old"],
+            "by_source": by_src_summary,
+        },
     }
     return selected, new_state

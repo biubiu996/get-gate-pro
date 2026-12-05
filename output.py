@@ -45,6 +45,14 @@ COUNTRY_ZH = {
     "SI": "斯洛文尼亚", "BG": "保加利亚", "RS": "塞尔维亚", "GE": "格鲁吉亚",
     "MD": "摩尔多瓦", "AM": "亚美尼亚", "KZ": "哈萨克斯坦", "UZ": "乌兹别克斯坦",
     "MN": "蒙古", "NP": "尼泊尔", "LK": "斯里兰卡", "MM": "缅甸",
+    "AL": "阿尔巴尼亚", "VE": "委内瑞拉", "PY": "巴拉圭", "UY": "乌拉圭",
+    "PK": "巴基斯坦", "BD": "孟加拉国", "KH": "柬埔寨", "LA": "老挝",
+    "BA": "波黑", "MK": "北马其顿", "AZ": "阿塞拜疆", "TJ": "塔吉克斯坦",
+    "TM": "土库曼斯坦", "KG": "吉尔吉斯斯坦", "ME": "黑山", "MO": "澳门",
+    "NG": "尼日利亚", "KE": "肯尼亚", "GH": "加纳", "TZ": "坦桑尼亚",
+    "BH": "巴林", "IQ": "伊拉克", "DO": "多米尼加", "GT": "危地马拉",
+    "HN": "洪都拉斯", "SV": "萨尔瓦多", "NI": "尼加拉瓜", "JM": "牙买加",
+    "PR": "波多黎各", "CU": "古巴", "SY": "叙利亚", "AF": "阿富汗",
 }
 
 NETWORK_BUCKETS = (
@@ -60,8 +68,8 @@ _REGION_PRIORITY = {
     "DE": 7, "FR": 8, "NL": 9, "CA": 10, "AU": 11, "TH": 12, "VN": 13,
     "ID": 14, "IT": 15, "MX": 16, "AE": 17, "CH": 18, "SE": 19,
 }
-# 仅剔除中国大陆直连无意义节点, 其余所有海外国家均保留以丰富多地区选择
-_EXCLUDED_COUNTRIES = {"CN"}
+# 剔除中国大陆直连无意义节点及 Tor (T1) 出口
+_EXCLUDED_COUNTRIES = {"CN", "T1"}
 
 
 def _country_rank(code: str, prefer_countries: list[str] | None = None) -> tuple[int, int]:
@@ -74,16 +82,173 @@ def _country_rank(code: str, prefer_countries: list[str] | None = None) -> tuple
     return (1, _REGION_PRIORITY.get(cc, 50))
 
 
+def pool_node_sort_key(node: dict[str, Any]) -> tuple[Any, ...]:
+    """代理池与直连节点排序键 (SSTP 不变):
+    纯净节点在前 -> uptime_ratio 高 -> alive_hours 长 -> 欺诈分低 -> Q 高 -> 延迟低.
+    """
+    is_pure = 0 if node.get("is_pure") else 1
+    up = node.get("uptime_ratio")
+    if up is None:
+        up = node.get("resi_pool_uptime_24")
+    if up is None:
+        up = node.get("direct_uptime_24")
+    up_val = float(up) if isinstance(up, (int, float)) else -1.0
+    alive_val = float(node.get("alive_hours") or 0.0)
+    fraud = purity.effective_fraud(node)
+    has_fraud = isinstance(fraud, (int, float))
+    quality = node.get("quality")
+    has_q = isinstance(quality, (int, float))
+    lat = node.get("worker_latency_ms")
+    if lat is None:
+        lat = node.get("latency_ms")
+    return (
+        is_pure,
+        -up_val,
+        -alive_val,
+        0 if has_fraud else 1,
+        int(round(float(fraud))) if has_fraud else 999,
+        0 if has_q else 1,
+        -(int(round(float(quality))) if has_q else -1),
+        lat is None,
+        int(round(float(lat))) if isinstance(lat, (int, float)) else 99999,
+        str(node.get("node_id") or node.get("host") or ""),
+    )
+
+
+def select_pool_nodes(
+    candidates: list[dict[str, Any]],
+    *,
+    max_per_country: int,
+    max_total: int,
+    fill_mode: str = "pure",
+    fill_per_country: int = 1,
+    max_fraud_fill: int = 45,
+    sticky: bool = True,
+    prefer_countries: list[str] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """代理池与直连节点统一发布筛选器: 纯净优先 + 老节点防挤占 (POOL_STICKY) + 国家点亮 (POOL_COUNTRY_FILL).
+
+    规则:
+      - POOL_COUNTRY_FILL=pure: 仅发布 is_pure=True 的节点
+      - POOL_COUNTRY_FILL=fill: 某国无纯净节点时, 允许补 POOL_FILL_PER_COUNTRY 个欺诈分 <= MAX_FRAUD_SCORE 的非纯净节点;
+        一旦同国出现纯净节点, fill 节点立即被替换
+      - POOL_STICKY=1: 已发布且本轮仍通过的老节点优先占名额, 仅允许纯净新节点替换非纯净老节点
+    """
+    mode = "fill" if str(fill_mode or "pure").lower() == "fill" else "pure"
+    per_cc_cap = max(1, int(max_per_country)) if max_per_country > 0 else 9999
+    total_cap = max(1, int(max_total)) if max_total > 0 else 9999
+    fill_cap = max(1, min(per_cc_cap, int(fill_per_country)))
+
+    by_cc: dict[str, list[dict[str, Any]]] = {}
+    all_old_ids: set[str] = set()
+    for node in candidates:
+        cc = str(node.get("country_code") or "").strip().upper()
+        if not cc or cc == "?" or cc in _EXCLUDED_COUNTRIES:
+            continue
+        nid = str(node.get("node_id") or f"{node.get('host')}:{node.get('port')}")
+        if node.get("was_published"):
+            all_old_ids.add(nid)
+        by_cc.setdefault(cc, []).append(node)
+
+    def _sticky_key(n: dict[str, Any]) -> tuple[Any, ...]:
+        if sticky:
+            return (0 if n.get("was_published") else 1, pool_node_sort_key(n))
+        return (0, pool_node_sort_key(n))
+
+    pure_queues: dict[str, list[dict[str, Any]]] = {}
+    fill_queues: dict[str, list[dict[str, Any]]] = {}
+
+    for cc, grp in by_cc.items():
+        pure_nodes = [n for n in grp if n.get("is_pure")]
+        if pure_nodes:
+            pure_nodes.sort(key=_sticky_key)
+            picked_pure = pure_nodes[:per_cc_cap]
+            for n in picked_pure:
+                n["is_fill"] = False
+            pure_queues[cc] = picked_pure
+        elif mode == "fill":
+            fill_eligible: list[dict[str, Any]] = []
+            for n in grp:
+                fraud = purity.effective_fraud(n)
+                if max_fraud_fill > 0 and isinstance(fraud, (int, float)) and fraud > max_fraud_fill:
+                    continue
+                fill_eligible.append(n)
+            if fill_eligible:
+                fill_eligible.sort(key=_sticky_key)
+                picked_fill = fill_eligible[:fill_cap]
+                for n in picked_fill:
+                    n["is_fill"] = True
+                fill_queues[cc] = picked_fill
+
+    selected: list[dict[str, Any]] = []
+    selected_ids: set[str] = set()
+
+    def _add_round_robin(queues: dict[str, list[dict[str, Any]]], only_sticky: bool | None = None) -> None:
+        ordered_ccs = sorted(
+            queues.keys(),
+            key=lambda c: (_country_rank(c, prefer_countries), pool_node_sort_key(queues[c][0])),
+        )
+        filtered = {}
+        for c in ordered_ccs:
+            items = [
+                n for n in queues[c]
+                if str(n.get("node_id") or f"{n.get('host')}:{n.get('port')}") not in selected_ids
+                and (only_sticky is None or bool(n.get("was_published")) is only_sticky)
+            ]
+            if items:
+                filtered[c] = items
+        r = 0
+        while len(selected) < total_cap and filtered:
+            added = False
+            for c in list(filtered.keys()):
+                q = filtered[c]
+                if r < len(q):
+                    node = q[r]
+                    nid = str(node.get("node_id") or f"{node.get('host')}:{node.get('port')}")
+                    selected.append(node)
+                    selected_ids.add(nid)
+                    added = True
+                    if len(selected) >= total_cap:
+                        return
+            if not added:
+                break
+            r += 1
+
+    # 1. 纯净节点优先占满 (sticky=True 时老纯净节点不被新纯净节点挤掉, 但新纯净节点永远优先于老 fill 节点)
+    if sticky:
+        _add_round_robin(pure_queues, only_sticky=True)
+        _add_round_robin(pure_queues, only_sticky=False)
+    else:
+        _add_round_robin(pure_queues, only_sticky=None)
+
+    # 2. fill 节点补空缺 (仅当 fill_mode='fill' 且总配额未满; sticky=True 时老 fill 优先于新 fill)
+    if mode == "fill" and len(selected) < total_cap:
+        if sticky:
+            _add_round_robin(fill_queues, only_sticky=True)
+            _add_round_robin(fill_queues, only_sticky=False)
+        else:
+            _add_round_robin(fill_queues, only_sticky=None)
+
+    retained_old = sum(1 for n in selected if n.get("was_published"))
+    replaced_old = len(all_old_ids - selected_ids)
+    fill_count = sum(1 for n in selected if n.get("is_fill"))
+    pure_count = sum(1 for n in selected if n.get("is_pure"))
+    return selected, {
+        "retained_old": retained_old,
+        "replaced_old": replaced_old,
+        "fill_count": fill_count,
+        "pure_count": pure_count,
+    }
+
+
 def _node_sort_key(node: dict[str, Any]) -> tuple[Any, ...]:
     """01/02/03 编号与精选排序规则:
-    1. 欺诈分 F 越低越前 (优先多源合计 purity.fraud, 回退 purity.scamalytics; 无分排最后)
-    2. 综合分 Q 越高越前 (Q10 > Q9 > ...)
-    3. 解锁能力越强越前 (住宅 > 未知 > 机房)
-    4. 来源信任优先级: 同等条件下 SSTP 节点优先于公开订阅 (vpntaiwan 只补空缺, 不抢默认首位)
-    5. 历史稳定性 (24-72h 长期在线率 & 低延迟波动) 越高越前 ("一直在线" 优于 "这次碰巧最快"!)
-    6. 实测延迟越低越前
-    7. 同档细分 quality_100 降序 -> 带宽降序
+    - SSTP 节点保持原有顺序: 欺诈分 F 升序 -> Q 降序 -> 住宅优先 -> 稳定性 -> 延迟 -> quality_100 -> 带宽
+    - 代理池节点排在 SSTP 之后 (is_public_sub=1), 内部沿用 pool_node_sort_key (纯净 -> uptime_ratio -> alive_hours -> F -> Q -> 延迟)
     """
+    is_public_sub = 1 if node.get("public_subscription") else 0
+    if node.get("source_type") == "resi_pool":
+        return (is_public_sub, 1, pool_node_sort_key(node))
     fraud = purity.effective_fraud(node)
     has_fraud = isinstance(fraud, (int, float))
     quality = node.get("quality")
@@ -91,23 +256,25 @@ def _node_sort_key(node: dict[str, Any]) -> tuple[Any, ...]:
     q100 = node.get("quality_100")
     stab = node.get("stability_score")
     stab_rank = int(round(float(stab))) if isinstance(stab, (int, float)) else 60
-    is_public_sub = 1 if node.get("public_subscription") else 0
     lat = node.get("worker_latency_ms")
     if lat is None:
         lat = node.get("latency_ms")
     return (
         is_public_sub,
-        0 if has_fraud else 1,
-        int(round(float(fraud))) if has_fraud else 999,
-        0 if has_q else 1,
-        -(int(round(float(quality))) if has_q else -1),
-        _TYPE_RANK.get(node.get("residential") or "unknown", 2),
-        -stab_rank,
-        lat is None,
-        int(lat) if isinstance(lat, (int, float)) else 99999,
-        -(int(q100) if isinstance(q100, (int, float)) else -1),
-        -(float(node.get("speed_mbps") or 0.0)),
-        node.get("host") or "",
+        0,
+        (
+            0 if has_fraud else 1,
+            int(round(float(fraud))) if has_fraud else 999,
+            0 if has_q else 1,
+            -(int(round(float(quality))) if has_q else -1),
+            _TYPE_RANK.get(node.get("residential") or "unknown", 2),
+            -stab_rank,
+            lat is None,
+            int(lat) if isinstance(lat, (int, float)) else 99999,
+            -(int(q100) if isinstance(q100, (int, float)) else -1),
+            -(float(node.get("speed_mbps") or 0.0)),
+            node.get("host") or "",
+        ),
     )
 
 

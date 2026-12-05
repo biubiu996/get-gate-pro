@@ -132,20 +132,27 @@ class Config:
     proxifly_base_url: str = "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/countries"
     monosans_url: str = "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies.json"
 
-    # 可选: 5 源统一住宅代理池 (sources/proxy_pool.py, 默认关闭 ENABLE_RESI_POOL=0)
+    # 可选: 全球免费 Worker 落地池 (sources/proxy_pool.py, 默认关闭 ENABLE_RESI_POOL=0)
     worker_check_base: str = field(default="", repr=False)
     enable_resi_pool: bool = False
     enable_proxifly: bool = True
     enable_monosans: bool = True
-    enable_trio666: bool = True
-    enable_dpangestuw: bool = True
+    enable_proxyscrape: bool = True
+    enable_trio666: bool = False
+    enable_dpangestuw: bool = False
     enable_gfpcom: bool = False
-    resi_pool_countries: list[str] = field(
-        default_factory=lambda: ["TW", "JP", "KR", "HK", "SG", "PH", "TR", "DE", "BO"]
-    )
-    pool_sample_cap: int = 1500
+    # POOL_COUNTRIES: 空列表表示 '*' (全球); 显式配置国家码列表时仅限目标国家
+    pool_countries: list[str] = field(default_factory=list)
+    resi_pool_countries: list[str] = field(default_factory=list)
+    pool_sample_cap: int = 700
+    pool_max_fraud: int = 30
+    pool_sticky: bool = True
+    # 0 表示自动: alive_hours >= 24 给 2 次连续失败容忍, 其余 1 次; 正整数表示显式覆盖
+    pool_drop_fails: int = 0
+    pool_country_fill: str = "pure"
+    pool_fill_per_country: int = 1
     resi_pool_max_per_country: int = 3
-    resi_pool_max_total: int = 12
+    resi_pool_max_total: int = 40
     resi_pool_source_timeout: float = 60.0
     resi_pool_tcp_timeout: float = 4.0
     resi_pool_tcp_concurrency: int = 500
@@ -155,18 +162,27 @@ class Config:
     site_check: bool = False
     site_check_timeout: float = 20.0
     ipdeny_cache_dir: str = ""
+    github_token: str = field(default="", repr=False)
 
     # 可选: 直连协议节点 (direct.py, 默认关闭 ENABLE_DIRECT_NODES=0, 独立输出 nodes-direct.txt)
     enable_direct_nodes: bool = False
     enable_direct_zmxoo: bool = True
-    enable_direct_vpntaiwan: bool = False
+    enable_direct_vpntaiwan: bool = True
+    enable_direct_nirevil: bool = True
+    enable_direct_ermaozi: bool = True
+    enable_direct_4n0nymou3: bool = True
+    enable_direct_roosterkid: bool = True
+    enable_direct_solispirit: bool = False
+    direct_sample_cap: int = 350
+    direct_solispirit_per_country: int = 12
     direct_residential_only: bool = True
+    direct_fill_mode: str = "pure"
     mihomo_version: str = "v1.19.34"
     mihomo_bin: str = ""
     direct_concurrency: int = 40
     direct_timeout: float = 25.0
     direct_zmxoo_url: str = "https://tian.zmxoo.xyz/linkapi"
-    direct_min_confirm_gap_sec: int = 0
+    direct_min_confirm_gap_sec: int = 600
     direct_sub_b64: bool = True
     previous_direct_url: str = ""
 
@@ -320,12 +336,33 @@ def load_config(env: Mapping[str, str] | None = None, repo_dir: str | None = Non
     asia_cc_raw = _env_value(env, "ASIA_PROXIES_COUNTRIES")
     asia_proxies_countries = [c.upper() for c in split_list(asia_cc_raw)] if asia_cc_raw else ["TW", "JP", "KR"]
 
-    resi_cc_raw = _env_value(env, "RESI_POOL_COUNTRIES")
-    resi_pool_countries = (
-        [c.upper() for c in split_list(resi_cc_raw)]
-        if resi_cc_raw
-        else ["TW", "JP", "KR", "HK", "SG", "PH", "TR", "DE", "BO"]
-    )
+    pool_cc_raw = _env_value(env, "POOL_COUNTRIES") or _env_value(env, "RESI_POOL_COUNTRIES")
+    if not pool_cc_raw or pool_cc_raw.strip().lower() in ("*", "all"):
+        pool_countries: list[str] = []
+    else:
+        pool_countries = [c.upper() for c in split_list(pool_cc_raw) if c not in ("*", "ALL")]
+
+    pool_country_fill_raw = _env_value(env, "POOL_COUNTRY_FILL", "pure").lower()
+    pool_country_fill = "fill" if pool_country_fill_raw == "fill" else "pure"
+
+    pool_drop_raw = _env_value(env, "POOL_DROP_FAILS")
+    if not pool_drop_raw or pool_drop_raw.lower() == "auto":
+        pool_drop_fails = 0
+    else:
+        try:
+            pool_drop_fails = max(0, int(pool_drop_raw))
+        except ValueError:
+            pool_drop_fails = 0
+
+    residential_only = _parse_bool(_env_value(env, "RESIDENTIAL_ONLY", "0"), False)
+    direct_resi_raw = _env_value(env, "DIRECT_RESIDENTIAL_ONLY")
+    if residential_only:
+        direct_fill_mode = "pure"
+    elif direct_resi_raw:
+        direct_fill_mode = "pure" if _parse_bool(direct_resi_raw, True) else "fill"
+    else:
+        direct_fill_mode = pool_country_fill
+    direct_residential_only = direct_fill_mode == "pure"
 
     worker_check_url = _env_value(env, "CHECK_WORKER")
     worker_check_base = _env_value(env, "CHECK_WORKER_BASE").rstrip("/") or _derive_worker_base(worker_check_url)
@@ -377,7 +414,7 @@ def load_config(env: Mapping[str, str] | None = None, repo_dir: str | None = Non
         max_total_nodes=max(0, int(_env_value(env, "MAX_TOTAL_NODES", "60"))),
         lite_total_nodes=max(1, int(_env_value(env, "LITE_TOTAL_NODES", "30"))),
         history_max_keep=max(0, int(_env_value(env, "HISTORY_MAX_KEEP", "60"))),
-        residential_only=_parse_bool(_env_value(env, "RESIDENTIAL_ONLY", "0"), False),
+        residential_only=residential_only,
         prefer_countries=prefer_countries,
         ipinfo_token=_env_value(env, "IPINFO_TOKEN"),
         ipapi_is_key=_env_value(env, "IPAPI_IS_KEY"),
@@ -440,13 +477,20 @@ def load_config(env: Mapping[str, str] | None = None, repo_dir: str | None = Non
         enable_resi_pool=_parse_bool(_env_value(env, "ENABLE_RESI_POOL", "0"), False),
         enable_proxifly=_parse_bool(_env_value(env, "ENABLE_PROXIFLY", "1"), True),
         enable_monosans=_parse_bool(_env_value(env, "ENABLE_MONOSANS", "1"), True),
-        enable_trio666=_parse_bool(_env_value(env, "ENABLE_TRIO666", "1"), True),
-        enable_dpangestuw=_parse_bool(_env_value(env, "ENABLE_DPANGESTUW", "1"), True),
+        enable_proxyscrape=_parse_bool(_env_value(env, "ENABLE_PROXYSCRAPE", "1"), True),
+        enable_trio666=_parse_bool(_env_value(env, "ENABLE_TRIO666", "0"), False),
+        enable_dpangestuw=_parse_bool(_env_value(env, "ENABLE_DPANGESTUW", "0"), False),
         enable_gfpcom=_parse_bool(_env_value(env, "ENABLE_GFPCOM", "0"), False),
-        resi_pool_countries=resi_pool_countries,
-        pool_sample_cap=max(50, int(_env_value(env, "POOL_SAMPLE_CAP", "1500"))),
-        resi_pool_max_per_country=max(1, min(10, int(_env_value(env, "RESI_POOL_MAX_PER_COUNTRY", "3")))),
-        resi_pool_max_total=max(1, min(50, int(_env_value(env, "RESI_POOL_MAX_TOTAL", "12")))),
+        pool_countries=pool_countries,
+        resi_pool_countries=pool_countries,
+        pool_sample_cap=max(50, int(_env_value(env, "POOL_SAMPLE_CAP", "700"))),
+        pool_max_fraud=max(0, min(100, int(_env_value(env, "POOL_MAX_FRAUD", "30")))),
+        pool_sticky=_parse_bool(_env_value(env, "POOL_STICKY", "1"), True),
+        pool_drop_fails=pool_drop_fails,
+        pool_country_fill=pool_country_fill,
+        pool_fill_per_country=max(1, min(10, int(_env_value(env, "POOL_FILL_PER_COUNTRY", "1")))),
+        resi_pool_max_per_country=max(1, min(20, int(_env_value(env, "RESI_POOL_MAX_PER_COUNTRY", "3")))),
+        resi_pool_max_total=max(1, min(200, int(_env_value(env, "RESI_POOL_MAX_TOTAL", "40")))),
         resi_pool_source_timeout=max(5.0, float(_env_value(env, "RESI_POOL_SOURCE_TIMEOUT", "60"))),
         resi_pool_tcp_timeout=max(1.0, float(_env_value(env, "RESI_POOL_TCP_TIMEOUT", "4"))),
         resi_pool_tcp_concurrency=max(10, min(1000, int(_env_value(env, "RESI_POOL_TCP_CONCURRENCY", "500")))),
@@ -456,16 +500,25 @@ def load_config(env: Mapping[str, str] | None = None, repo_dir: str | None = Non
         site_check=_parse_bool(_env_value(env, "SITE_CHECK", "0"), False),
         site_check_timeout=max(5.0, float(_env_value(env, "SITE_CHECK_TIMEOUT", "20"))),
         ipdeny_cache_dir=_env_value(env, "IPDENY_CACHE_DIR"),
+        github_token=_env_value(env, "GITHUB_TOKEN"),
         enable_direct_nodes=_parse_bool(_env_value(env, "ENABLE_DIRECT_NODES", "0"), False),
         enable_direct_zmxoo=_parse_bool(_env_value(env, "ENABLE_DIRECT_ZMXOO", "1"), True),
-        enable_direct_vpntaiwan=_parse_bool(_env_value(env, "ENABLE_DIRECT_VPNTAIWAN", "0"), False),
-        direct_residential_only=_parse_bool(_env_value(env, "DIRECT_RESIDENTIAL_ONLY", "1"), True),
+        enable_direct_vpntaiwan=_parse_bool(_env_value(env, "ENABLE_DIRECT_VPNTAIWAN", "1"), True),
+        enable_direct_nirevil=_parse_bool(_env_value(env, "ENABLE_DIRECT_NIREVIL", "1"), True),
+        enable_direct_ermaozi=_parse_bool(_env_value(env, "ENABLE_DIRECT_ERMAOZI", "1"), True),
+        enable_direct_4n0nymou3=_parse_bool(_env_value(env, "ENABLE_DIRECT_4N0NYMOU3", "1"), True),
+        enable_direct_roosterkid=_parse_bool(_env_value(env, "ENABLE_DIRECT_ROOSTERKID", "1"), True),
+        enable_direct_solispirit=_parse_bool(_env_value(env, "ENABLE_DIRECT_SOLISPIRIT", "0"), False),
+        direct_sample_cap=max(20, int(_env_value(env, "DIRECT_SAMPLE_CAP", "350"))),
+        direct_solispirit_per_country=max(1, min(50, int(_env_value(env, "DIRECT_SOLISPIRIT_PER_COUNTRY", "12")))),
+        direct_residential_only=direct_residential_only,
+        direct_fill_mode=direct_fill_mode,
         mihomo_version=_env_value(env, "MIHOMO_VERSION", "v1.19.34") or "v1.19.34",
         mihomo_bin=_env_value(env, "MIHOMO_BIN"),
         direct_concurrency=max(1, min(80, int(_env_value(env, "DIRECT_CONCURRENCY", "40")))),
         direct_timeout=max(5.0, float(_env_value(env, "DIRECT_TIMEOUT", "25"))),
         direct_zmxoo_url=_env_value(env, "DIRECT_ZMXOO_URL", "https://tian.zmxoo.xyz/linkapi"),
-        direct_min_confirm_gap_sec=max(0, int(_env_value(env, "DIRECT_MIN_CONFIRM_GAP_SEC", "0"))),
+        direct_min_confirm_gap_sec=max(0, int(_env_value(env, "DIRECT_MIN_CONFIRM_GAP_SEC", "600"))),
         direct_sub_b64=_parse_bool(_env_value(env, "DIRECT_SUB_B64", "1"), True),
         previous_direct_url=previous_direct_url,
         secret_key=secret_key,

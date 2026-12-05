@@ -154,7 +154,7 @@ def main() -> None:
                 results.extend(resi_nodes)
         except Exception as exc:  # noqa: BLE001
             logsetup.get("RESI POOL").warning(
-                "5源住宅代理池异常 (已跳过, 不影响主流水线): %s: %s", type(exc).__name__, exc
+                "全球免费落地池异常 (已跳过, 不影响主流水线): %s: %s", type(exc).__name__, exc
             )
 
     success = [item for item in results if item.get("success")]

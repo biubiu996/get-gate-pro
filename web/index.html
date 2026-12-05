@@ -104,7 +104,11 @@ function rowHtml(n) {
   if (n.residential === "residential") badge = '<span class="badge b-res">住宅</span>';
   else if (n.residential === "datacenter") badge = '<span class="badge b-dc">机房</span>';
   else badge = '<span class="badge b-unk">未知</span>';
-  if (n.source_type === "resi_pool") badge += '<span class="badge b-pub" title="公开开放代理，可能随时消失或记录流量，切勿用于敏感登录">公开免费代理，非自有节点</span>';
+  if (n.source_type === "resi_pool") {
+    badge += '<span class="badge b-pub" title="公开开放代理，可能随时消失或记录流量，切勿用于敏感登录">公开免费代理，非自有节点</span>';
+    if (n.is_pure) badge += '<span class="badge b-res" style="margin-left:4px">纯净</span>';
+    else if (n.is_fill) badge += '<span class="badge b-dc" style="margin-left:4px" title="该国家暂无纯净住宅节点，临时补位点亮">补位</span>';
+  }
   else if (n.public_subscription) badge += '<span class="badge b-pub" title="来自公开免费订阅，可能存在记录风险，请勿用于敏感账号">公开订阅</span>';
   const exit = n.exit ? ((n.exit.ip || "?") + " · " + (n.exit.org || n.exit.country || "")) : "-";
   const latStr = n.latency_ms != null ? (n.latency_ms + ' ms' + (n.jitter_ms != null ? ' (±' + n.jitter_ms + ')' : '')) : '-';
@@ -179,8 +183,12 @@ function renderDirect() {
     if (n.residential === "residential") badge = '<span class="badge b-res">住宅</span>';
     else if (n.residential === "datacenter") badge = '<span class="badge b-dc">机房</span>';
     else badge = '<span class="badge b-unk">未知</span>';
+    if (n.is_pure) badge += '<span class="badge b-res" style="margin-left:4px">纯净</span>';
+    else if (n.is_fill) badge += '<span class="badge b-dc" style="margin-left:4px">补位</span>';
     const exitText = [n.exit_ip || "", n.asn ? ("AS" + n.asn) : "", n.rdns || n.org || ""].filter(Boolean).join(" · ") || "-";
-    const uptimeStr = n.uptime_24 != null ? Math.round(Number(n.uptime_24) * 100) + "%" : "-";
+    const upVal = n.uptime_ratio != null ? n.uptime_ratio : n.uptime_24;
+    const aliveStr = n.alive_hours != null ? (" / " + Number(n.alive_hours).toFixed(1) + "h") : "";
+    const uptimeStr = upVal != null ? (Math.round(Number(upVal) * 100) + "%" + aliveStr) : "-";
     return '<tr>' +
       '<td><strong>' + esc(n.label || "-") + '</strong></td>' +
       '<td>' + esc(n.source || "-") + '</td>' +
@@ -198,14 +206,14 @@ function renderDirect() {
   box.innerHTML = '<div class="country" style="margin-top:20px">' +
     '<div class="head">' +
       '<span>🔗 直连节点 <span class="tag">客户端直连 · 不经过 CF/Worker · 独立订阅 <a href="nodes-direct.txt" target="_blank" style="color:var(--accent)">nodes-direct.txt</a></span></span>' +
-      '<span class="tag">候选 ' + (st.candidates || 0) + ' · 真连通 ' + (st.mihomo_ok || 0) + ' · 住宅 ' + (st.residential || 0) + ' · 发布 ' + (st.published || 0) + '</span>' +
+      '<span class="tag">候选 ' + (st.candidates || 0) + ' · 真连通 ' + (st.mihomo_ok || 0) + ' · 住宅 ' + (st.residential || 0) + ' · 纯净 ' + (st.pure || 0) + ' · 发布 ' + (st.published || 0) + (st.published_fill ? (' (补位 ' + st.published_fill + ')') : '') + '</span>' +
     '</div>' +
     '<div style="padding:8px 16px;font-size:12px;color:var(--muted);border-top:1px solid var(--border)">' +
       (srcParts.length ? ('按源: ' + srcParts.join(" | ") + '　') : '') +
       (protoParts.length ? ('按协议: ' + protoParts.join(" | ")) : '') +
       ' · 原始分享链接仅写入 nodes-direct.txt，本页不暴露凭据。' +
     '</div>' +
-    '<table><thead><tr><th>标签</th><th>来源</th><th>协议/传输</th><th>出口国家</th><th class="hide-m">出口 IP / ASN / rDNS</th><th>欺诈分</th><th>综合评分</th><th>延迟</th><th class="hide-m">24次可用率</th><th>类型</th></tr></thead>' +
+    '<table><thead><tr><th>标签</th><th>来源</th><th>协议/传输</th><th>出口国家</th><th class="hide-m">出口 IP / ASN / rDNS</th><th>欺诈分</th><th>综合评分</th><th>延迟</th><th class="hide-m">72h可用率/在线</th><th>类型</th></tr></thead>' +
     '<tbody>' + rowsHtml + '</tbody></table>' +
   '</div>';
 }

@@ -22,11 +22,14 @@ import shutil
 import socket
 import ssl
 import stat
+import statistics
 import struct
 import subprocess
 import tempfile
 import time
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlsplit
@@ -55,6 +58,13 @@ _BAD_PROXY_IDX_RE = re.compile(
 )
 _VPNTW_FILE_RE = re.compile(r"^([0-4])-(\d{8})\.(txt|yaml)$", re.I)
 
+DIRECT_NIREVIL_URL = "https://raw.githubusercontent.com/NiREvil/vless/main/sub/SSTime"
+DIRECT_ERMAOZI_URL = "https://raw.githubusercontent.com/ermaozi/get_subscribe/main/subscribe/v2ray.txt"
+DIRECT_4N0NYMOU3_URL = "https://raw.githubusercontent.com/4n0nymou3/multi-proxy-config-fetcher/main/configs/proxy_configs.txt"
+DIRECT_ROOSTERKID_URL = "https://raw.githubusercontent.com/roosterkid/openproxylist/main/V2RAY_RAW.txt"
+DIRECT_SOLISPIRIT_API = "https://api.github.com/repos/SoliSpirit/v2ray-configs/contents/Countries"
+DIRECT_SOLISPIRIT_RAW = "https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/main/Countries/{filename}"
+
 _COUNTRY_NAME = {
     "TW": "Taiwan",
     "JP": "Japan",
@@ -73,6 +83,16 @@ _COUNTRY_NAME = {
     "CA": "Canada",
     "AU": "Australia",
 }
+
+
+def _github_headers(cfg: Config) -> dict[str, str]:
+    headers = {
+        "User-Agent": "Mozilla/5.0 (compatible; gate-checker/2.0)",
+        "Accept": "application/vnd.github+json",
+    }
+    if getattr(cfg, "github_token", ""):
+        headers["Authorization"] = f"Bearer {cfg.github_token}"
+    return headers
 
 
 def _b64_decode_str(raw: str) -> str:
@@ -112,6 +132,14 @@ def _split_alpn(raw: str) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+def _safe_port(u: Any, default: int = 443) -> int:
+    """安全读取 urlsplit().port (未加方括号的 IPv6 或非法端口返回 0 而不是抛 ValueError)."""
+    try:
+        return int(u.port or default)
+    except ValueError:
+        return 0
+
+
 def link_to_clash(link: str) -> dict[str, Any] | None:
     """将分享链接解析为 Mihomo proxy 字典 (所有节点统一 skip-cert-verify: True).
 
@@ -125,20 +153,23 @@ def link_to_clash(link: str) -> dict[str, Any] | None:
     if scheme in _UNSUPPORTED_LOG_SCHEMES or scheme not in SUPPORTED_PROTOCOLS:
         return None
 
-    if scheme == "vmess":
-        return _parse_vmess(raw)
-    if scheme == "ss":
-        return _parse_ss(raw)
-    if scheme == "vless":
-        return _parse_vless(raw)
-    if scheme == "trojan":
-        return _parse_trojan(raw)
-    if scheme == "anytls":
-        return _parse_anytls(raw)
-    if scheme in ("hysteria2", "hy2"):
-        return _parse_hysteria2(raw)
-    if scheme in ("socks5", "http", "https"):
-        return _parse_socks_http(raw, scheme)
+    try:
+        if scheme == "vmess":
+            return _parse_vmess(raw)
+        if scheme == "ss":
+            return _parse_ss(raw)
+        if scheme == "vless":
+            return _parse_vless(raw)
+        if scheme == "trojan":
+            return _parse_trojan(raw)
+        if scheme == "anytls":
+            return _parse_anytls(raw)
+        if scheme in ("hysteria2", "hy2"):
+            return _parse_hysteria2(raw)
+        if scheme in ("socks5", "http", "https"):
+            return _parse_socks_http(raw, scheme)
+    except Exception:
+        return None
     return None
 
 
@@ -149,7 +180,7 @@ def _parse_vless(link: str) -> dict[str, Any] | None:
         return None
     uid = unquote(u.username or "").strip()
     host = (u.hostname or "").strip()
-    port = u.port or 443
+    port = _safe_port(u, 443)
     if not uid or not _is_usable_server(host) or not (1 <= port <= 65535):
         return None
     qs = parse_qs(u.query, keep_blank_values=True)
@@ -305,7 +336,7 @@ def _parse_trojan(link: str) -> dict[str, Any] | None:
     if u.password is not None:
         pwd = f"{pwd}:{unquote(u.password)}"
     host = (u.hostname or "").strip()
-    port = u.port or 443
+    port = _safe_port(u, 443)
     if not pwd or not _is_usable_server(host) or not (1 <= port <= 65535):
         return None
     qs = parse_qs(u.query, keep_blank_values=True)
@@ -427,7 +458,7 @@ def _parse_anytls(link: str) -> dict[str, Any] | None:
     if u.password is not None:
         pwd = f"{pwd}:{unquote(u.password)}"
     host = (u.hostname or "").strip()
-    port = u.port or 443
+    port = _safe_port(u, 443)
     if not pwd or not _is_usable_server(host) or not (1 <= port <= 65535):
         return None
     qs = parse_qs(u.query, keep_blank_values=True)
@@ -461,7 +492,7 @@ def _parse_hysteria2(link: str) -> dict[str, Any] | None:
     if u.password:
         pwd = f"{pwd}:{unquote(u.password)}"
     host = (u.hostname or "").strip()
-    port = u.port or 443
+    port = _safe_port(u, 443)
     if not pwd or not _is_usable_server(host) or not (1 <= port <= 65535):
         return None
     qs = parse_qs(u.query, keep_blank_values=True)
@@ -499,7 +530,7 @@ def _parse_socks_http(link: str, scheme: str) -> dict[str, Any] | None:
         return None
     host = (u.hostname or "").strip()
     default_port = 443 if scheme == "https" else (1080 if scheme == "socks5" else 80)
-    port = u.port or default_port
+    port = _safe_port(u, default_port)
     if not _is_usable_server(host) or not (1 <= port <= 65535):
         return None
 
@@ -708,43 +739,153 @@ def _proxy_transport(proxy: dict[str, Any]) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 2. 直连来源抓取 (zmxoo.xyz + vpntaiwan)
+# 2. 直连来源抓取 (zmxoo / vpntaiwan / NiREvil / ermaozi / 4n0nymou3 / roosterkid / SoliSpirit)
 # ---------------------------------------------------------------------------
+
+
+def _extract_links_from_lines(text: str) -> list[str]:
+    out: list[str] = []
+    for raw_line in (text or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith("//"):
+            continue
+        if "://" in line:
+            out.append(line)
+    return out
 
 
 def _decode_maybe_base64_links(text: str) -> list[str]:
     raw = (text or "").strip()
     if not raw:
         return []
-    if "://" in raw:
-        return [l.strip() for l in raw.splitlines() if "://" in l]
+    plain = _extract_links_from_lines(raw)
+    if plain:
+        return plain
     try:
-        decoded = _b64_decode_str("".join(raw.split()))
-        if "://" in decoded:
-            return [l.strip() for l in decoded.splitlines() if "://" in l]
+        # 剔除首行注释后再尝试 base64 解码
+        payload_lines = [l.strip() for l in raw.splitlines() if l.strip() and not l.strip().startswith(("#", "//"))]
+        decoded = _b64_decode_str("".join(payload_lines))
+        return _extract_links_from_lines(decoded)
     except Exception:
         pass
     return []
 
 
-def fetch_zmxoo_links(cfg: Config, session: requests.Session) -> list[tuple[str, str]]:
-    """拉取 https://tian.zmxoo.xyz/linkapi, 返回 [(source_name, link), ...]."""
+def _fetch_simple_link_source(
+    source_name: str,
+    url: str,
+    session: requests.Session,
+    *,
+    timeout: float = 45.0,
+) -> list[tuple[str, str]]:
+    """通用直连分享链接源拉取 (自动兼容明文与 Base64, 单源失败不影响整体)."""
     try:
         resp = session.get(
-            cfg.direct_zmxoo_url,
-            timeout=30,
+            url,
+            timeout=timeout,
             headers={"User-Agent": "Mozilla/5.0 (compatible; gate-checker/2.0)"},
         )
         if resp.status_code != 200:
-            log.info("zmxoo 返回 HTTP %s (已跳过)", resp.status_code)
+            log.info("%s 返回 HTTP %s (已跳过)", source_name, resp.status_code)
             return []
         text = resp.content.decode("utf-8", errors="replace")
         links = _decode_maybe_base64_links(text)
-        log.info("zmxoo 拉取到 %d 条原始分享链接", len(links))
-        return [("zmxoo", ln) for ln in links]
+        log.info("%s 拉取到 %d 条原始分享链接", source_name, len(links))
+        return [(source_name, ln) for ln in links]
     except Exception as exc:
-        log.info("zmxoo 拉取失败 (已跳过): %s: %s", type(exc).__name__, exc)
+        log.info("%s 拉取失败 (已跳过): %s: %s", source_name, type(exc).__name__, exc)
         return []
+
+
+def fetch_zmxoo_links(cfg: Config, session: requests.Session) -> list[tuple[str, str]]:
+    """拉取 https://tian.zmxoo.xyz/linkapi, 返回 [(source_name, link), ...]."""
+    return _fetch_simple_link_source("zmxoo", cfg.direct_zmxoo_url, session, timeout=30.0)
+
+
+def fetch_nirevil_links(cfg: Config, session: requests.Session) -> list[tuple[str, str]]:
+    return _fetch_simple_link_source("nirevil", DIRECT_NIREVIL_URL, session, timeout=45.0)
+
+
+def fetch_ermaozi_links(cfg: Config, session: requests.Session) -> list[tuple[str, str]]:
+    return _fetch_simple_link_source("ermaozi", DIRECT_ERMAOZI_URL, session, timeout=45.0)
+
+
+def fetch_4n0nymou3_links(cfg: Config, session: requests.Session) -> list[tuple[str, str]]:
+    return _fetch_simple_link_source("4n0nymou3", DIRECT_4N0NYMOU3_URL, session, timeout=45.0)
+
+
+def fetch_roosterkid_links(cfg: Config, session: requests.Session) -> list[tuple[str, str]]:
+    return _fetch_simple_link_source("roosterkid", DIRECT_ROOSTERKID_URL, session, timeout=45.0)
+
+
+def fetch_solispirit_links(cfg: Config, session: requests.Session) -> list[tuple[str, str]]:
+    """拉取 SoliSpirit/v2ray-configs/Countries/{Country}.txt (目录列表缓存 24h, 每国最多取 12 条)."""
+    cache_dir = cfg.ipdeny_cache_dir.strip() or os.path.join(tempfile.gettempdir(), "get_gate_cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    cache_path = os.path.join(cache_dir, "solispirit_countries.json")
+    now = time.time()
+    filenames: list[str] = []
+
+    if os.path.exists(cache_path):
+        try:
+            if (now - os.path.getmtime(cache_path)) < 24 * 3600:
+                cached = json.loads(open(cache_path, "r", encoding="utf-8").read())
+                if isinstance(cached, list) and cached:
+                    filenames = [str(x) for x in cached]
+        except Exception:
+            filenames = []
+
+    if not filenames:
+        try:
+            resp = session.get(DIRECT_SOLISPIRIT_API, timeout=25, headers=_github_headers(cfg))
+            if resp.status_code == 200:
+                entries = resp.json()
+                if isinstance(entries, list):
+                    filenames = sorted(
+                        str(ent.get("name"))
+                        for ent in entries
+                        if isinstance(ent, dict) and str(ent.get("name") or "").endswith(".txt")
+                    )
+                    if filenames:
+                        try:
+                            with open(cache_path, "w", encoding="utf-8") as fh:
+                                json.dump(filenames, fh)
+                        except Exception:
+                            pass
+            else:
+                log.info("SoliSpirit 目录列出返回 HTTP %s (已跳过)", resp.status_code)
+        except Exception as exc:
+            log.info("SoliSpirit 目录列出失败 (已跳过): %s", exc)
+            if os.path.exists(cache_path):
+                try:
+                    cached = json.loads(open(cache_path, "r", encoding="utf-8").read())
+                    if isinstance(cached, list):
+                        filenames = [str(x) for x in cached]
+                except Exception:
+                    pass
+
+    if not filenames:
+        return []
+
+    per_cc = max(1, int(getattr(cfg, "direct_solispirit_per_country", 12) or 12))
+
+    def _one_file(fname: str) -> list[tuple[str, str]]:
+        url = DIRECT_SOLISPIRIT_RAW.format(filename=quote(fname, safe=""))
+        try:
+            r = session.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0 (compatible; gate-checker/2.0)"})
+            if r.status_code != 200:
+                return []
+            lns = _decode_maybe_base64_links(r.content.decode("utf-8", errors="replace"))
+            return [("solispirit", ln) for ln in lns[:per_cc]]
+        except Exception:
+            return []
+
+    out: list[tuple[str, str]] = []
+    with ThreadPoolExecutor(max_workers=10) as ex:
+        for chunk in ex.map(_one_file, filenames):
+            out.extend(chunk)
+    log.info("SoliSpirit (%d 国文件, 每国<=%d) 拉取到 %d 条原始分享链接", len(filenames), per_cc, len(out))
+    return out
 
 
 def _parse_yaml_proxy_blocks(text: str) -> list[dict[str, Any]]:
@@ -815,7 +956,7 @@ def fetch_vpntaiwan_direct_links(
             resp = session.get(
                 api_url,
                 timeout=20,
-                headers={"User-Agent": "Mozilla/5.0 (gate-checker/2.0)", "Accept": "application/vnd.github+json"},
+                headers=_github_headers(cfg),
             )
             if resp.status_code != 200:
                 continue
@@ -879,46 +1020,78 @@ def fetch_vpntaiwan_direct_links(
     return links
 
 
+def sample_direct_source_items(items: list[dict[str, Any]], cap: int) -> list[dict[str, Any]]:
+    """按节点 key (node_id) 确定性排序取前 cap 个 (不要随机), 保证跨轮可算历史可用率."""
+    ordered = sorted(items, key=lambda x: str(x.get("node_id") or ""))
+    if cap > 0 and len(ordered) > cap:
+        return ordered[:cap]
+    return ordered
+
+
 def collect_direct_candidates(
     cfg: Config,
     session: requests.Session,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """拉取已启用的直连源, 解析为 proxy 字典并按 (协议, 服务器, 端口, 凭据) 去重."""
-    raw_pairs: list[tuple[str, str]] = []
-    if cfg.enable_direct_zmxoo:
-        raw_pairs.extend(fetch_zmxoo_links(cfg, session))
-    if cfg.enable_direct_vpntaiwan:
-        raw_pairs.extend(fetch_vpntaiwan_direct_links(cfg, session))
+    """拉取全部已启用的直连源, 每源按节点 key 确定性抽样至 DIRECT_SAMPLE_CAP, 再全局去重."""
+    source_fetchers: list[tuple[str, bool, Any]] = [
+        ("zmxoo", cfg.enable_direct_zmxoo, fetch_zmxoo_links),
+        ("vpntaiwan", cfg.enable_direct_vpntaiwan, fetch_vpntaiwan_direct_links),
+        ("nirevil", cfg.enable_direct_nirevil, fetch_nirevil_links),
+        ("ermaozi", cfg.enable_direct_ermaozi, fetch_ermaozi_links),
+        ("4n0nymou3", cfg.enable_direct_4n0nymou3, fetch_4n0nymou3_links),
+        ("roosterkid", cfg.enable_direct_roosterkid, fetch_roosterkid_links),
+        ("solispirit", cfg.enable_direct_solispirit, fetch_solispirit_links),
+    ]
 
-    seen: set[tuple[str, str, int, str]] = set()
+    sample_cap = max(0, int(getattr(cfg, "direct_sample_cap", 350) or 350))
+    global_seen: set[tuple[str, str, int, str]] = set()
     items: list[dict[str, Any]] = []
     skipped = Counter()
 
-    for src, link in raw_pairs:
-        scheme = link.split("://", 1)[0].strip().lower() if "://" in link else "other"
-        proxy = link_to_clash(link)
-        if proxy is None:
-            if scheme == "ss" and "plugin=" in link.lower():
-                skipped["ss_plugin"] += 1
-            else:
-                skipped[scheme] += 1
+    for src_name, enabled, fetcher in source_fetchers:
+        if not enabled:
             continue
-        dkey = direct_dedupe_key(proxy)
-        if dkey in seen:
+        try:
+            raw_pairs = fetcher(cfg, session)
+        except Exception as exc:
+            log.info("直连源 %s 抓取异常 (已跳过): %s: %s", src_name, type(exc).__name__, exc)
             continue
-        seen.add(dkey)
-        items.append(
-            {
-                "node_id": direct_node_id(proxy),
-                "direct_source": src,
-                "protocol": dkey[0],
-                "transport": _proxy_transport(proxy),
-                "host": str(proxy["server"]),
-                "port": int(proxy["port"]),
-                "link": link,
-                "proxy": proxy,
-            }
-        )
+
+        src_seen: set[tuple[str, str, int, str]] = set()
+        src_items: list[dict[str, Any]] = []
+        for src, link in raw_pairs:
+            scheme = link.split("://", 1)[0].strip().lower() if "://" in link else "other"
+            proxy = link_to_clash(link)
+            if proxy is None:
+                if scheme == "ss" and "plugin=" in link.lower():
+                    skipped["ss_plugin"] += 1
+                else:
+                    skipped[scheme] += 1
+                continue
+            dkey = direct_dedupe_key(proxy)
+            if dkey in src_seen:
+                continue
+            src_seen.add(dkey)
+            src_items.append(
+                {
+                    "node_id": direct_node_id(proxy),
+                    "direct_source": src,
+                    "protocol": dkey[0],
+                    "transport": _proxy_transport(proxy),
+                    "host": str(proxy["server"]),
+                    "port": int(proxy["port"]),
+                    "link": link,
+                    "proxy": proxy,
+                }
+            )
+
+        sampled = sample_direct_source_items(src_items, sample_cap)
+        for item in sampled:
+            dkey = direct_dedupe_key(item["proxy"])
+            if dkey in global_seen:
+                continue
+            global_seen.add(dkey)
+            items.append(item)
 
     if skipped:
         log.info("直连协议跳过统计: %s", dict(skipped))
@@ -1211,7 +1384,7 @@ def _wait_for_ports(ports: list[int], proc: subprocess.Popen[Any], timeout: floa
     return False
 
 
-def probe_via_mihomo(
+def _probe_mihomo_batch(
     mihomo_bin: str,
     items: list[dict[str, Any]],
     *,
@@ -1219,7 +1392,7 @@ def probe_via_mihomo(
     timeout: float = 25.0,
     base_port: int = 20000,
 ) -> list[dict[str, Any]]:
-    """启动临时 mihomo 进程并发实测全部直连节点, 结束后严格 terminate."""
+    """启动单个临时 mihomo 进程并发实测一批直连节点 (<=750), 结束后严格 terminate."""
     if not items:
         return []
 
@@ -1243,7 +1416,7 @@ def probe_via_mihomo(
         )
         try:
             ports = [actual_base_port + i for i in range(len(valid_items))]
-            if not _wait_for_ports(ports, proc, timeout=10.0):
+            if not _wait_for_ports(ports, proc, timeout=12.0):
                 log.warning("mihomo 本地检测端口 127.0.0.1:%d..%d 启动超时", ports[0], ports[-1])
                 return []
 
@@ -1278,18 +1451,20 @@ def probe_via_mihomo(
     results: list[dict[str, Any]] = []
     for item, (exit_ip, exit_loc, latency_ms) in zip(valid_items, traces):
         rec = dict(item)
-        if exit_ip:
+        loc_u = (exit_loc or "").strip().upper()
+        # 丢弃 Tor 出口 (loc=T1)
+        if exit_ip and loc_u != "T1":
             rec["success"] = True
             rec["status"] = "success"
             rec["latency_ms"] = latency_ms
             rec["worker_latency_ms"] = latency_ms
             rec["exit"] = {
                 "ip": exit_ip,
-                "country_code": exit_loc or "",
-                "country": _COUNTRY_NAME.get(exit_loc or "", exit_loc or ""),
+                "country_code": loc_u,
+                "country": output.COUNTRY_ZH.get(loc_u, _COUNTRY_NAME.get(loc_u, loc_u)),
             }
-            rec["country_code"] = exit_loc or ""
-            rec["country"] = _COUNTRY_NAME.get(exit_loc or "", exit_loc or "")
+            rec["country_code"] = loc_u
+            rec["country"] = output.COUNTRY_ZH.get(loc_u, _COUNTRY_NAME.get(loc_u, loc_u))
         else:
             rec["success"] = False
             rec["status"] = "failed"
@@ -1298,8 +1473,36 @@ def probe_via_mihomo(
     return results
 
 
+def probe_via_mihomo(
+    mihomo_bin: str,
+    items: list[dict[str, Any]],
+    *,
+    concurrency: int = 40,
+    timeout: float = 25.0,
+    base_port: int = 20000,
+    batch_size: int = 700,
+) -> list[dict[str, Any]]:
+    """启动临时 mihomo 进程并发实测全部直连节点 (超 750 节点自动分批, 避免 FD 耗尽), 结束后严格 terminate."""
+    if not items:
+        return []
+    if len(items) <= 750 or batch_size <= 0:
+        return _probe_mihomo_batch(
+            mihomo_bin, items, concurrency=concurrency, timeout=timeout, base_port=base_port
+        )
+    out: list[dict[str, Any]] = []
+    for idx in range(0, len(items), batch_size):
+        chunk = items[idx : idx + batch_size]
+        log.info("mihomo 分批检测: 第 %d 批 (%d 个节点)", idx // batch_size + 1, len(chunk))
+        out.extend(
+            _probe_mihomo_batch(
+                mihomo_bin, chunk, concurrency=concurrency, timeout=timeout, base_port=base_port
+            )
+        )
+    return out
+
+
 # ---------------------------------------------------------------------------
-# 4. 直连节点端到端主流程 (收集 -> mihomo 真连 -> 现有质量评估 -> 发布/输出)
+# 4. 直连节点端到端主流程 (收集 -> mihomo 真连 -> 现有质量评估 -> 统一第 3 节发布规则 -> 输出)
 # ---------------------------------------------------------------------------
 
 
@@ -1327,6 +1530,34 @@ def _normalize_carryover_text(prev_text: str, *, encode_b64: bool = True) -> str
     return raw + "\n"
 
 
+def _round_robin_by_country(items: list[dict[str, Any]], prefer_countries: list[str] | None) -> list[dict[str, Any]]:
+    """按国家轮转排列待标注纯净度的直连节点, 确保全球几十个国家都能获得 purity 额度."""
+    by_cc: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for item in items:
+        cc = str(item.get("country_code") or "?").upper()
+        by_cc[cc].append(item)
+    for grp in by_cc.values():
+        grp.sort(
+            key=lambda r: (
+                0 if r.get("direct_source") == "zmxoo" else 1,
+                int(r.get("latency_ms") or 99999),
+            )
+        )
+    ordered_ccs = sorted(by_cc.keys(), key=lambda c: (output._country_rank(c, prefer_countries), c))
+    out: list[dict[str, Any]] = []
+    r = 0
+    while len(out) < len(items):
+        added = False
+        for cc in ordered_ccs:
+            if r < len(by_cc[cc]):
+                out.append(by_cc[cc][r])
+                added = True
+        if not added:
+            break
+        r += 1
+    return out
+
+
 def collect_and_verify(
     cfg: Config,
     session: requests.Session,
@@ -1336,7 +1567,7 @@ def collect_and_verify(
     *,
     now: int | None = None,
 ) -> tuple[str | None, dict[str, Any] | None, dict[str, Any]]:
-    """直连协议节点主入口.
+    """直连协议节点主入口 (沿用第 3 节统一发布规则: 纯净判定/POOL_MAX_FRAUD/排序/POOL_STICKY/POOL_DROP_FAILS/POOL_COUNTRY_FILL).
 
     返回 (nodes_direct_text, data_direct_section, new_direct_state).
     ENABLE_DIRECT_NODES=0 时立即返回 (None, None, prev), 不下载也不启动 mihomo.
@@ -1344,6 +1575,12 @@ def collect_and_verify(
     prev = dict(previous_direct_state) if isinstance(previous_direct_state, dict) else {}
     history: dict[str, dict[str, Any]] = {
         str(k): dict(v) for k, v in (prev.get("history") or {}).items() if isinstance(v, dict)
+    }
+    prev_purity_cache: dict[str, dict[str, Any]] = {
+        str(k): dict(v) for k, v in (prev.get("purity_cache") or {}).items() if isinstance(v, dict)
+    }
+    prev_meta_by_id: dict[str, dict[str, Any]] = {
+        str(k): dict(v) for k, v in (prev.get("last_meta") or {}).items() if isinstance(v, dict)
     }
     ts_now = int(time.time()) if now is None else int(now)
 
@@ -1365,6 +1602,7 @@ def collect_and_verify(
             blacklisted += 1
             continue
         active.append(c)
+    active_by_id = {c["node_id"]: c for c in active}
 
     if not active:
         log.info("直连节点候选为 0 (跳过黑名单=%d), 保留上次 nodes-direct.txt", blacklisted)
@@ -1373,13 +1611,15 @@ def collect_and_verify(
                 "candidates": len(candidates),
                 "mihomo_ok": 0,
                 "residential": 0,
+                "pure": 0,
+                "fill": 0,
                 "published": 0,
                 "skipped_protocols": skipped_proto,
                 "by_source": {},
                 "by_protocol": {},
             },
             "nodes": [],
-        }, {"last_run_ts": ts_now, "history": history}
+        }, {"last_run_ts": ts_now, "history": history, "purity_cache": prev_purity_cache, "last_meta": prev_meta_by_id}
 
     # 1. mihomo 本地真连获取真实出口 IP 与延迟
     probed = probe_via_mihomo(
@@ -1391,31 +1631,43 @@ def collect_and_verify(
 
     # 2. 对所有 mihomo 通过的节点, 用出口 IP 走现有 purity.annotate + checker.classify_network + quality_score
     # 关键: 节点服务器 IP/域名和出口 IP 不同时一律以出口 IP 为准, 临时清空 host 防止服务器域名干扰纯净度判定!
-    mihomo_ok = [r for r in probed if r.get("success") and (r.get("exit") or {}).get("ip")]
+    fill_mode = getattr(cfg, "direct_fill_mode", "pure" if cfg.direct_residential_only else "fill")
+    if cfg.residential_only:
+        fill_mode = "pure"
+
+    mihomo_ok = [
+        r for r in probed
+        if r.get("success") and (r.get("exit") or {}).get("ip") and str(r.get("country_code") or "").upper() != "T1"
+    ]
     if mihomo_ok:
-        # 优先给 zmxoo 及偏好国家 (TW/JP/KR) 分配 purity_max_new 配额
-        mihomo_ok.sort(
-            key=lambda r: (
-                0 if r.get("direct_source") == "zmxoo" else 1,
-                output._country_rank(str(r.get("country_code") or "?"), cfg.prefer_countries),
-                int(r.get("latency_ms") or 99999),
-            )
+        mihomo_ok = _round_robin_by_country(mihomo_ok, cfg.prefer_countries)
+        cached_history_stubs = [
+            {"exit": {"ip": ip_s}, "purity": pdict}
+            for ip_s, pdict in prev_purity_cache.items()
+            if isinstance(pdict, dict)
+        ]
+        direct_purity_cfg = replace(
+            cfg,
+            purity_max_new=max(cfg.purity_max_new, 200 if fill_mode == "fill" else 120),
         )
         saved_hosts = [item.get("host") for item in mihomo_ok]
         for item in mihomo_ok:
             item["host"] = ""
         try:
-            purity.annotate(mihomo_ok, [], cfg)
+            purity.annotate(mihomo_ok, cached_history_stubs, direct_purity_cfg)
         finally:
             for item, orig_host in zip(mihomo_ok, saved_hosts):
                 item["host"] = orig_host
+
         for item in mihomo_ok:
             pur = item.get("purity") or {}
             exit_info = item.get("exit") or {}
+            exit_ip = str(exit_info.get("ip") or "").strip()
+            if exit_ip and isinstance(pur, dict) and pur.get("purity") is not None:
+                prev_purity_cache[exit_ip] = pur
             exit_asn = checker.parse_asn(pur.get("asn") or exit_info.get("asn"))
             exit_rdns = pur.get("rdns")
             exit_org = pur.get("org") or exit_info.get("org") or ""
-            # 出口国家以 trace loc 为准, 若为空回退 ip-api country_code
             ip_api_src = (pur.get("sources") or {}).get("ip_api") if isinstance(pur.get("sources"), dict) else None
             exit_cc = str(
                 exit_info.get("country_code")
@@ -1425,12 +1677,11 @@ def collect_and_verify(
             if not exit_cc and exit_asn in checker.TW_RESI_ASNS:
                 exit_cc = "TW"
             item["country_code"] = exit_cc or "?"
-            item["country"] = _COUNTRY_NAME.get(exit_cc, exit_cc or "未知")
+            item["country"] = output.COUNTRY_ZH.get(exit_cc, _COUNTRY_NAME.get(exit_cc, exit_cc or "未知"))
             exit_info["asn"] = exit_asn
             exit_info["org"] = exit_org
             exit_info["country_code"] = exit_cc
             item["exit_rdns"] = exit_rdns
-            # 用出口 IP 属性通过现有 checker.classify_network (不传入服务器 host 避免误伤)
             item["residential"] = checker.classify_network(
                 "",
                 exit_org,
@@ -1442,9 +1693,15 @@ def collect_and_verify(
             item["quality_100"] = purity.quality_score_100(item)
             item["quality"] = purity.quality_score(item)
 
+            pure_eval = purity.evaluate_pure_node(item, max_fraud=cfg.pool_max_fraud)
+            item["is_pure"] = bool(pure_eval["is_pure"])
+            item["flags_checked"] = bool(pure_eval["flags_checked"])
+            item["ipapi_flags"] = dict(pure_eval["ipapi_flags"])
+            item["is_fill"] = False
+
     # 3. 统计按源 / 按协议的通过率
-    by_source: dict[str, dict[str, int]] = defaultdict(lambda: {"total": 0, "ok": 0, "residential": 0})
-    by_protocol: dict[str, dict[str, int]] = defaultdict(lambda: {"total": 0, "ok": 0, "residential": 0})
+    by_source: dict[str, dict[str, int]] = defaultdict(lambda: {"total": 0, "ok": 0, "residential": 0, "pure": 0})
+    by_protocol: dict[str, dict[str, int]] = defaultdict(lambda: {"total": 0, "ok": 0, "residential": 0, "pure": 0})
     for item in probed:
         src = str(item.get("direct_source") or "?")
         proto = str(item.get("protocol") or "?")
@@ -1456,55 +1713,103 @@ def collect_and_verify(
             if item.get("residential") == "residential":
                 by_source[src]["residential"] += 1
                 by_protocol[proto]["residential"] += 1
+            if item.get("is_pure"):
+                by_source[src]["pure"] += 1
+                by_protocol[proto]["pure"] += 1
 
-    # 4. 硬过滤 + 连续 2 次发布状态机 (失败 1 次即下线)
-    resi_only = bool(cfg.direct_residential_only or cfg.residential_only)
+    # 4. 硬过滤 + 第 3 节统一状态机 (连续 2 次发布 / 出口 IP 变则重置 / POOL_DROP_FAILS 容错下线 / 72h 可用率)
     qualified_by_id: dict[str, dict[str, Any]] = {}
     residential_total = 0
+    pure_total = 0
 
     for item in mihomo_ok:
         if item.get("residential") == "residential":
             residential_total += 1
-        if resi_only and item.get("residential") != "residential":
+        if item.get("is_pure"):
+            pure_total += 1
+        cc = str(item.get("country_code") or "").upper()
+        if not cc or cc in ("CN", "T1", "?"):
             continue
         fraud = purity.effective_fraud(item)
-        if cfg.max_fraud_score > 0 and isinstance(fraud, (int, float)) and fraud > cfg.max_fraud_score:
-            continue
-        if str(item.get("country_code") or "").upper() == "CN":
-            continue
+        if fill_mode != "fill":
+            if not item.get("is_pure"):
+                continue
+        else:
+            if not item.get("is_pure"):
+                if cfg.max_fraud_score > 0 and isinstance(fraud, (int, float)) and fraud > cfg.max_fraud_score:
+                    continue
         qualified_by_id[item["node_id"]] = item
 
-    # 所有本轮测过的节点 + 上一轮已发布/待确认但本轮缺失的节点都要更新状态 (失败 1 次即下线!)
     all_checked_ids = {item["node_id"] for item in probed}
     prev_active_ids = {
         nid for nid, rec in history.items() if rec.get("published") or int(rec.get("consecutive_ok") or 0) > 0
     }
     published_pool: list[dict[str, Any]] = []
+    source_uptimes: dict[str, list[float]] = defaultdict(list)
 
     for nid in all_checked_ids | prev_active_ids:
         node = qualified_by_id.get(nid)
+        ex_ip = str((node.get("exit") or {}).get("ip") or "") if node is not None else ""
         rec = state.record_resi_pool_outcome(
             history,
             nid,
             ok=(node is not None),
             now=ts_now,
             cert_error=False,
+            exit_ip=ex_ip,
             min_confirm_gap_sec=cfg.direct_min_confirm_gap_sec,
+            window_hours=cfg.stability_window_hours,
+            drop_fails=cfg.pool_drop_fails,
         )
         if node is not None:
-            node["direct_uptime_24"] = rec["uptime_24"]
+            node["uptime_ratio"] = rec["uptime_ratio"]
+            node["alive_hours"] = rec["alive_hours"]
+            node["direct_uptime_24"] = rec["uptime_ratio"]
             node["samples_72h"] = int(rec.get("seen") or 0)
-            node["stability_score"] = int(round(float(rec["uptime_24"]) * 100.0))
+            node["stability_score"] = int(round(float(rec["uptime_ratio"]) * 100.0))
+            node["was_published"] = bool(rec.get("was_published"))
+            source_uptimes[str(node.get("direct_source") or "?")].append(float(rec["uptime_ratio"]))
             if rec.get("published"):
                 published_pool.append(node)
+        elif rec.get("published") and nid in active_by_id and nid in prev_meta_by_id:
+            # 长寿直连老节点 (alive_hours >= 24) 单次失败宽限: 使用内存中本轮拉到的链接 + 上轮非敏感元数据暂留
+            meta = dict(prev_meta_by_id[nid])
+            cand = active_by_id[nid]
+            grace_node = {
+                **cand,
+                "country_code": meta.get("exit_country", "?"),
+                "country": output.COUNTRY_ZH.get(str(meta.get("exit_country") or "?"), str(meta.get("exit_country") or "未知")),
+                "residential": meta.get("residential", "unknown"),
+                "is_pure": bool(meta.get("is_pure")),
+                "flags_checked": bool(meta.get("flags_checked")),
+                "ipapi_flags": dict(meta.get("ipapi_flags") or {}),
+                "purity": {"fraud": meta.get("fraud"), "purity": (100 - meta["fraud"]) if isinstance(meta.get("fraud"), (int, float)) else None},
+                "quality": meta.get("quality"),
+                "latency_ms": meta.get("latency_ms"),
+                "exit": {
+                    "ip": meta.get("exit_ip"),
+                    "asn": meta.get("asn"),
+                    "org": meta.get("org"),
+                    "country_code": meta.get("exit_country"),
+                },
+                "exit_rdns": meta.get("rdns"),
+                "uptime_ratio": rec["uptime_ratio"],
+                "alive_hours": rec["alive_hours"],
+                "direct_uptime_24": rec["uptime_ratio"],
+                "was_published": True,
+                "grace_retained": True,
+            }
+            published_pool.append(grace_node)
 
-    # 5. 使用现有 output._node_sort_key 排序 + 独立计数 MAX_NODES_PER_COUNTRY / MAX_TOTAL_NODES
-    curated = output.select_curated_nodes(
+    # 5. 第 3 节统一筛选: 纯净优先 + POOL_STICKY 老节点防挤占 + POOL_COUNTRY_FILL + 独立上限
+    curated, sel_stats = output.select_pool_nodes(
         published_pool,
         max_per_country=cfg.max_nodes_per_country,
         max_total=cfg.max_total_nodes,
-        max_fraud_score=cfg.max_fraud_score,
-        residential_only=resi_only,
+        fill_mode=fill_mode,
+        fill_per_country=cfg.pool_fill_per_country,
+        max_fraud_fill=cfg.max_fraud_score,
+        sticky=cfg.pool_sticky,
         prefer_countries=cfg.prefer_countries,
     )
 
@@ -1512,7 +1817,6 @@ def collect_and_verify(
     counters = dict(existing_counts or {})
     valid_kinds = {k for k, _ in output.NETWORK_BUCKETS}
 
-    # 按偏好国与 _node_sort_key 排序输出
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for node in curated:
         grouped[str(node.get("country_code") or "?").upper()].append(node)
@@ -1523,8 +1827,9 @@ def collect_and_verify(
 
     direct_lines: list[str] = []
     direct_meta_nodes: list[dict[str, Any]] = []
+    next_last_meta: dict[str, dict[str, Any]] = {}
     for cc in ordered_ccs:
-        for node in sorted(grouped[cc], key=output._node_sort_key):
+        for node in sorted(grouped[cc], key=output.pool_node_sort_key):
             kind = node.get("residential") or "unknown"
             if kind not in valid_kinds:
                 kind = "unknown"
@@ -1535,25 +1840,31 @@ def collect_and_verify(
             direct_lines.append(rewritten)
 
             exit_info = node.get("exit") or {}
+            meta_row = {
+                "label": label,
+                "source": node.get("direct_source"),
+                "protocol": node.get("protocol"),
+                "transport": node.get("transport"),
+                "exit_country": cc,
+                "exit_ip": exit_info.get("ip"),
+                "asn": exit_info.get("asn"),
+                "org": exit_info.get("org"),
+                "rdns": node.get("exit_rdns"),
+                "residential": kind,
+                "fraud": purity.effective_fraud(node),
+                "quality": node.get("quality"),
+                "latency_ms": node.get("latency_ms"),
+                "uptime_24": node.get("uptime_ratio"),
+                "uptime_ratio": node.get("uptime_ratio"),
+                "alive_hours": node.get("alive_hours"),
+                "is_pure": bool(node.get("is_pure")),
+                "flags_checked": bool(node.get("flags_checked")),
+                "ipapi_flags": dict(node.get("ipapi_flags") or {}),
+                "is_fill": bool(node.get("is_fill")),
+            }
             # data.json 绝不写入原始分享链接/凭据!
-            direct_meta_nodes.append(
-                {
-                    "label": label,
-                    "source": node.get("direct_source"),
-                    "protocol": node.get("protocol"),
-                    "transport": node.get("transport"),
-                    "exit_country": cc,
-                    "exit_ip": exit_info.get("ip"),
-                    "asn": exit_info.get("asn"),
-                    "org": exit_info.get("org"),
-                    "rdns": node.get("exit_rdns"),
-                    "residential": kind,
-                    "fraud": purity.effective_fraud(node),
-                    "quality": node.get("quality"),
-                    "latency_ms": node.get("latency_ms"),
-                    "uptime_24": node.get("direct_uptime_24"),
-                }
-            )
+            direct_meta_nodes.append(meta_row)
+            next_last_meta[str(node["node_id"])] = meta_row
 
     if direct_lines:
         direct_text: str | None = encode_direct_subscription(direct_lines, encode_b64=cfg.direct_sub_b64)
@@ -1563,30 +1874,84 @@ def collect_and_verify(
     else:
         direct_text = None
 
-    # 清理 7 天过期历史
+    # 清理过期历史与控制 purity_cache 体积 (最多保留 600 个最近 IP)
     cutoff = ts_now - cfg.stats_ttl_days * 24 * 3600
     for k in [key for key, val in history.items() if int(val.get("last") or 0) < cutoff]:
         history.pop(k, None)
+    if len(prev_purity_cache) > 600:
+        keep_keys = list(prev_purity_cache.keys())[-600:]
+        prev_purity_cache = {k: prev_purity_cache[k] for k in keep_keys}
+
+    # 按来源汇总打印纯净数、uptime_ratio 中位数、老节点保留/替换、fill 节点数
+    by_src_summary: dict[str, dict[str, Any]] = {}
+    cur_ids = {str(n.get("node_id") or "") for n in curated}
+    for src in sorted(by_source.keys()):
+        ups = source_uptimes.get(src) or []
+        med_up = round(statistics.median(ups), 3) if ups else None
+        src_cur = [n for n in curated if str(n.get("direct_source") or "?") == src]
+        src_pub = [n for n in published_pool if str(n.get("direct_source") or "?") == src]
+        src_ret = sum(1 for n in src_cur if n.get("was_published"))
+        src_rep = sum(1 for n in src_pub if n.get("was_published") and str(n.get("node_id") or "") not in cur_ids)
+        src_fill = sum(1 for n in src_cur if n.get("is_fill"))
+        by_src_summary[src] = {
+            "pure": by_source[src]["pure"],
+            "median_uptime_ratio": med_up,
+            "retained_old": src_ret,
+            "replaced_old": src_rep,
+            "fill": src_fill,
+            "published": len(src_cur),
+        }
+        log.info(
+            "  [直连源汇总:%s] 通过=%d/%d | 纯净=%d | uptime中位数=%s | 老节点保留=%d / 被替换=%d | fill=%d | 发布=%d",
+            src,
+            by_source[src]["ok"],
+            by_source[src]["total"],
+            by_source[src]["pure"],
+            f"{med_up:.1%}" if med_up is not None else "-",
+            src_ret,
+            src_rep,
+            src_fill,
+            len(src_cur),
+        )
 
     direct_section = {
         "stats": {
+            "mode": fill_mode,
             "candidates": len(candidates),
             "mihomo_ok": len(mihomo_ok),
             "residential": residential_total,
+            "pure": pure_total,
             "published": len(direct_lines),
+            "published_pure": sel_stats["pure_count"],
+            "published_fill": sel_stats["fill_count"],
+            "retained_old": sel_stats["retained_old"],
+            "replaced_old": sel_stats["replaced_old"],
             "skipped_protocols": skipped_proto,
             "by_source": dict(by_source),
+            "by_source_summary": by_src_summary,
             "by_protocol": dict(by_protocol),
         },
         "nodes": direct_meta_nodes,
     }
     log.info(
-        "直连节点汇总: 候选=%d | mihomo通=%d | 住宅=%d | 发布=%d | 按源=%s | 按协议=%s",
+        "直连节点汇总 (mode=%s, sticky=%d, max_fraud=%d): 候选=%d | mihomo通=%d | 住宅=%d | 纯净=%d | "
+        "发布=%d (纯净=%d, fill=%d, 保留老节点=%d, 替换老节点=%d)",
+        fill_mode,
+        1 if cfg.pool_sticky else 0,
+        cfg.pool_max_fraud,
         len(candidates),
         len(mihomo_ok),
         residential_total,
+        pure_total,
         len(direct_lines),
-        dict(by_source),
-        dict(by_protocol),
+        sel_stats["pure_count"],
+        sel_stats["fill_count"],
+        sel_stats["retained_old"],
+        sel_stats["replaced_old"],
     )
-    return direct_text, direct_section, {"last_run_ts": ts_now, "history": history}
+    return direct_text, direct_section, {
+        "last_run_ts": ts_now,
+        "history": history,
+        "purity_cache": prev_purity_cache,
+        "last_meta": next_last_meta,
+    }

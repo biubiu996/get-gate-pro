@@ -306,24 +306,73 @@ def record_resi_pool_outcome(
     ok: bool,
     now: int,
     cert_error: bool = False,
+    exit_ip: str = "",
     min_confirm_gap_sec: int = 600,
-    max_history: int = 24,
+    window_hours: int = 72,
+    drop_fails: int = 0,
+    max_history: int = 160,
     blacklist_hours: float = 24.0,
 ) -> dict[str, Any]:
-    """记录单个代理池落地最近 24 次的历史并执行发布/下线/黑名单状态机.
+    """记录单个代理池/直连落地的滚动历史并执行发布/存活时长/容错下线/黑名单状态机.
 
     规则:
-      - TLS 证书异常 (疑似 MITM): 立即拉黑 24h 并下线
-      - 连续 2 次通过且两次间隔 >= min_confirm_gap_sec (默认 10 分钟) 才进入 published=True
-      - 发布后任意 1 次失败即下线 (published=False)
-      - 最近 24 次历史 (样本 >=2) 可用率 <50% 进黑名单 24h
+      - 记录 first_seen、last_ok、检测次数(seen)、成功次数(ok)、出口 IP (exit_ip) 及是否变化
+      - 出口 IP 变化时当成新节点重新计时 (重置 first_seen / first_ok_ts / recent / published)
+      - uptime_ratio: 最近 window_hours (默认 72h, 沿用 STABILITY_WINDOW_HOURS) 成功率
+      - alive_hours: 从第一次连续通过到现在一直在线的小时数
+      - 上线: 连续 2 次通过且间隔 >= min_confirm_gap_sec (默认 10 分钟) 才进入 published=True
+      - 下线: 已发布节点连续失败 POOL_DROP_FAILS 次才下线 (默认 alive_hours >= 24 给 2 次, 其余 1 次)
+      - TLS 证书异常 (疑似 MITM): 立即下线并拉黑 24h
+      - uptime_ratio < 50% (窗口内样本 >= 2): 下线并进黑名单 24h
     """
     ts = int(now)
+    win_sec = max(1, int(window_hours)) * 3600
+    cutoff = ts - win_sec
     rec = dict(history.get(key) or {})
+
+    was_published = bool(rec.get("published"))
+    prev_consec = int(rec.get("consecutive_ok") or 0)
+    prev_fail_streak = int(rec.get("fail_streak") or 0)
+    first_ok_ts = int(rec.get("first_ok_ts") or 0)
+    first_seen = int(rec.get("first_seen") or 0)
+    prev_exit_ip = str(rec.get("exit_ip") or "").strip()
+    cur_exit_ip = str(exit_ip or "").strip()
+
+    # 出口 IP 变化 -> 当成新节点重新计时
+    exit_ip_changed = bool(ok and not cert_error and cur_exit_ip and prev_exit_ip and cur_exit_ip != prev_exit_ip)
+    if exit_ip_changed:
+        recent: list[list[int]] = [[ts, 1]]
+        rec["recent"] = recent
+        rec["first_seen"] = ts
+        rec["first_ok_ts"] = ts
+        rec["last_ok"] = ts
+        rec["last"] = ts
+        rec["seen"] = 1
+        rec["ok"] = 1
+        rec["uptime_ratio"] = 1.0
+        rec["uptime_24"] = 1.0
+        rec["alive_hours"] = 0.0
+        rec["consecutive_ok"] = 1
+        rec["fail_streak"] = 0
+        rec["published"] = False
+        rec["exit_ip"] = cur_exit_ip
+        rec["exit_ip_changed"] = True
+        rec["was_published"] = False
+        history[key] = rec
+        return rec
+
+    rec["exit_ip_changed"] = False
+    rec["was_published"] = was_published
+    if cur_exit_ip:
+        rec["exit_ip"] = cur_exit_ip
+    if not first_seen:
+        first_seen = first_ok_ts or ts
+    rec["first_seen"] = first_seen
+
     recent = [
         [int(e[0]), int(e[1])]
         for e in (rec.get("recent") or [])
-        if isinstance(e, list) and len(e) >= 2
+        if isinstance(e, list) and len(e) >= 2 and int(e[0]) >= cutoff
     ]
     recent.append([ts, 1 if (ok and not cert_error) else 0])
     if len(recent) > max_history:
@@ -331,48 +380,71 @@ def record_resi_pool_outcome(
     rec["recent"] = recent
     rec["seen"] = len(recent)
     rec["ok"] = sum(e[1] for e in recent)
-    rec["uptime_24"] = round(rec["ok"] / max(1, rec["seen"]), 3)
+    ratio = round(rec["ok"] / max(1, rec["seen"]), 3)
+    rec["uptime_ratio"] = ratio
+    rec["uptime_24"] = ratio
     rec["last"] = ts
-
-    was_published = bool(rec.get("published"))
-    prev_consec = int(rec.get("consecutive_ok") or 0)
-    first_ok_ts = int(rec.get("first_ok_ts") or 0)
 
     if cert_error:
         rec["published"] = False
         rec["consecutive_ok"] = 0
+        rec["fail_streak"] = prev_fail_streak + 1
         rec["first_ok_ts"] = 0
+        rec["alive_hours"] = 0.0
         rec["last_fail"] = ts
         rec["cert_error"] = True
         rec["blacklist_until"] = ts + int(blacklist_hours * 3600)
     elif ok:
         rec["last_ok"] = ts
+        rec["fail_streak"] = 0
         if was_published:
             rec["published"] = True
             rec["consecutive_ok"] = prev_consec + 1
             if not first_ok_ts:
-                rec["first_ok_ts"] = ts
+                first_ok_ts = first_seen or ts
+            rec["first_ok_ts"] = first_ok_ts
+            rec["alive_hours"] = round(max(0.0, (ts - first_ok_ts) / 3600.0), 2)
         elif prev_consec >= 1 and first_ok_ts > 0:
             if (ts - first_ok_ts) >= min_confirm_gap_sec:
                 rec["published"] = True
                 rec["consecutive_ok"] = prev_consec + 1
+                rec["alive_hours"] = round(max(0.0, (ts - first_ok_ts) / 3600.0), 2)
             else:
                 # 两次间隔不足 10 分钟, 保持待确认状态 (不重置 first_ok_ts)
                 rec["published"] = False
                 rec["consecutive_ok"] = prev_consec
+                rec["alive_hours"] = round(max(0.0, (ts - first_ok_ts) / 3600.0), 2)
         else:
             rec["published"] = False
             rec["consecutive_ok"] = 1
             rec["first_ok_ts"] = ts
+            rec["alive_hours"] = 0.0
     else:
-        # 发布后失败 1 次即刻下线
+        fail_streak = prev_fail_streak + 1
+        rec["fail_streak"] = fail_streak
+        rec["last_fail"] = ts
+        prev_alive_h = (
+            round(max(0.0, (ts - first_ok_ts) / 3600.0), 2)
+            if (was_published and first_ok_ts > 0)
+            else float(rec.get("alive_hours") or 0.0)
+        )
+        drop_threshold = int(drop_fails) if int(drop_fails) > 0 else (2 if prev_alive_h >= 24.0 else 1)
+        if was_published and fail_streak < drop_threshold:
+            # 长寿节点 (alive_hours >= 24) 给予容错宽限, 连续失败达到阈值才下线
+            rec["published"] = True
+            rec["alive_hours"] = prev_alive_h
+        else:
+            rec["published"] = False
+            rec["consecutive_ok"] = 0
+            rec["first_ok_ts"] = 0
+            rec["alive_hours"] = 0.0
+
+    # 最近 window_hours (72h) 可用率 <50% (至少 2 次记录) 进黑名单 24h 并下线
+    if len(recent) >= 2 and ratio < 0.5:
         rec["published"] = False
         rec["consecutive_ok"] = 0
         rec["first_ok_ts"] = 0
-        rec["last_fail"] = ts
-
-    # 最近 24 次可用率 <50% (至少 2 次记录) 进黑名单 24h
-    if len(recent) >= 2 and rec["uptime_24"] < 0.5:
+        rec["alive_hours"] = 0.0
         rec["blacklist_until"] = max(int(rec.get("blacklist_until") or 0), ts + int(blacklist_hours * 3600))
 
     history[key] = rec

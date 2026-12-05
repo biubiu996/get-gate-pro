@@ -64,20 +64,34 @@ jobs:
           ENABLE_RESI_POOL: ${{ vars.ENABLE_RESI_POOL }}
           ENABLE_PROXIFLY: ${{ vars.ENABLE_PROXIFLY }}
           ENABLE_MONOSANS: ${{ vars.ENABLE_MONOSANS }}
+          ENABLE_PROXYSCRAPE: ${{ vars.ENABLE_PROXYSCRAPE }}
           ENABLE_TRIO666: ${{ vars.ENABLE_TRIO666 }}
           ENABLE_DPANGESTUW: ${{ vars.ENABLE_DPANGESTUW }}
           ENABLE_GFPCOM: ${{ vars.ENABLE_GFPCOM }}
+          POOL_COUNTRIES: ${{ vars.POOL_COUNTRIES }}
           RESI_POOL_COUNTRIES: ${{ vars.RESI_POOL_COUNTRIES }}
           POOL_SAMPLE_CAP: ${{ vars.POOL_SAMPLE_CAP }}
+          POOL_MAX_FRAUD: ${{ vars.POOL_MAX_FRAUD }}
+          POOL_STICKY: ${{ vars.POOL_STICKY }}
+          POOL_DROP_FAILS: ${{ vars.POOL_DROP_FAILS }}
+          POOL_COUNTRY_FILL: ${{ vars.POOL_COUNTRY_FILL }}
+          POOL_FILL_PER_COUNTRY: ${{ vars.POOL_FILL_PER_COUNTRY }}
           RESI_POOL_MAX_PER_COUNTRY: ${{ vars.RESI_POOL_MAX_PER_COUNTRY }}
           RESI_POOL_MAX_TOTAL: ${{ vars.RESI_POOL_MAX_TOTAL }}
           SITE_CHECK: ${{ vars.SITE_CHECK }}
           ENABLE_DIRECT_NODES: ${{ vars.ENABLE_DIRECT_NODES }}
           ENABLE_DIRECT_ZMXOO: ${{ vars.ENABLE_DIRECT_ZMXOO }}
           ENABLE_DIRECT_VPNTAIWAN: ${{ vars.ENABLE_DIRECT_VPNTAIWAN }}
+          ENABLE_DIRECT_NIREVIL: ${{ vars.ENABLE_DIRECT_NIREVIL }}
+          ENABLE_DIRECT_ERMAOZI: ${{ vars.ENABLE_DIRECT_ERMAOZI }}
+          ENABLE_DIRECT_4N0NYMOU3: ${{ vars.ENABLE_DIRECT_4N0NYMOU3 }}
+          ENABLE_DIRECT_ROOSTERKID: ${{ vars.ENABLE_DIRECT_ROOSTERKID }}
+          ENABLE_DIRECT_SOLISPIRIT: ${{ vars.ENABLE_DIRECT_SOLISPIRIT }}
+          DIRECT_SAMPLE_CAP: ${{ vars.DIRECT_SAMPLE_CAP }}
           DIRECT_RESIDENTIAL_ONLY: ${{ vars.DIRECT_RESIDENTIAL_ONLY }}
           DIRECT_SUB_B64: ${{ vars.DIRECT_SUB_B64 }}
           MIHOMO_VERSION: ${{ vars.MIHOMO_VERSION }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Configure Pages
         uses: actions/configure-pages@v6

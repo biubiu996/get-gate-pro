@@ -181,6 +181,8 @@ def query_ipapi_is(
         data = resp.json()
         if not isinstance(data, dict) or data.get("error"):
             return None
+        if not any(k in data for k in ("ip", "is_proxy", "is_vpn", "is_tor", "is_abuser", "is_datacenter", "asn")):
+            return None
         asn_obj = data.get("asn") if isinstance(data.get("asn"), dict) else {}
         comp_obj = data.get("company") if isinstance(data.get("company"), dict) else {}
         asn_type = str(asn_obj.get("type") or "").strip().lower()
@@ -511,6 +513,53 @@ def quality_score_100(node: dict[str, Any]) -> int:
         elif stab_score < 60:
             total_10 -= min(1.0, (60.0 - float(stab_score)) / 30.0)
     return max(0, min(100, int(round(total_10 * 10.0))))
+
+
+def evaluate_pure_node(
+    node: dict[str, Any],
+    *,
+    max_fraud: int = 30,
+) -> dict[str, Any]:
+    """统一判定代理池/直连节点是否为'纯净节点'.
+
+    定义:
+      1. classify_network 判住宅 (residential == 'residential')
+      2. purity.effective_fraud <= POOL_MAX_FRAUD (默认 30)
+      3. ipapi.is 未标记 is_proxy / is_vpn / is_tor / is_abuser
+         - 若无 ipapi.is 响应 (例如未配置 IPAPI_IS_KEY 被限流返回空), 仅按前两条判定,
+           并记录 flags_checked=False.
+    """
+    is_resi = node.get("residential") == "residential"
+    fraud = effective_fraud(node)
+    fraud_ok = isinstance(fraud, (int, float)) and float(fraud) <= float(max_fraud)
+
+    pur = node.get("purity") if isinstance(node.get("purity"), dict) else {}
+    sources = pur.get("sources") if isinstance(pur.get("sources"), dict) else {}
+    ipapi_src = sources.get("ipapi_is") if isinstance(sources.get("ipapi_is"), dict) else None
+
+    if ipapi_src is not None and any(
+        k in ipapi_src
+        for k in ("proxy", "is_proxy", "vpn", "is_vpn", "tor", "is_tor", "abuser", "is_abuser")
+    ):
+        flags_checked = True
+        ipapi_flags = {
+            "is_proxy": bool(ipapi_src.get("proxy") or ipapi_src.get("is_proxy")),
+            "is_vpn": bool(ipapi_src.get("vpn") or ipapi_src.get("is_vpn")),
+            "is_tor": bool(ipapi_src.get("tor") or ipapi_src.get("is_tor")),
+            "is_abuser": bool(ipapi_src.get("abuser") or ipapi_src.get("is_abuser")),
+        }
+        flags_clean = not any(ipapi_flags.values())
+    else:
+        flags_checked = False
+        ipapi_flags = {}
+        flags_clean = True
+
+    is_pure = bool(is_resi and fraud_ok and flags_clean)
+    return {
+        "is_pure": is_pure,
+        "flags_checked": flags_checked,
+        "ipapi_flags": ipapi_flags,
+    }
 
 
 def quality_score(node: dict[str, Any]) -> int | None:

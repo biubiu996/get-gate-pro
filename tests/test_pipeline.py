@@ -1480,6 +1480,8 @@ def test_direct_link_to_clash_and_remark_rewrite():
     assert p_https["sni"] == "proxy.example.com" and p_https["skip-cert-verify"] is True
 
     assert direct.link_to_clash("wireguard://privkey@1.2.3.4:51820?publickey=abc#wg") is None
+    # 非法/未加方括号的 IPv6 端口不抛 ValueError, 静默返回 None
+    assert direct.link_to_clash("hysteria2://pw@2001:db8:bc8:32d7:17b::11:22000?sni=a.com#badv6") is None
 
     # 6. 备注改写: 其余部分逐字节不变, 中文备注正确 URL 编码
     label = "台湾-住宅-01-F4-Q10"
@@ -1696,3 +1698,267 @@ def test_direct_pipeline_exit_ip_rules_caps_carryover_and_invariance(monkeypatch
         b_off = open(os.path.join(output.output_dir(cfg_off), fname), "rb").read()
         b_on = open(os.path.join(output.output_dir(cfg_on), fname), "rb").read()
         assert b_off == b_on, f"{fname} differs when ENABLE_DIRECT_NODES toggles!"
+
+
+def test_global_pool_config_defaults_proxyscrape_v4_and_deterministic_md5_sampling():
+    cfg = config.load_config(env={"CHECK_WORKER": "https://w.example/check?sstp=vpn:vpn@"})
+    assert cfg.enable_resi_pool is False
+    assert cfg.enable_proxifly is True
+    assert cfg.enable_monosans is True
+    assert cfg.enable_proxyscrape is True
+    assert cfg.enable_trio666 is False
+    assert cfg.enable_dpangestuw is False
+    assert cfg.enable_gfpcom is False
+    assert cfg.pool_countries == []  # '*' 全球
+    assert cfg.pool_sample_cap == 700
+    assert cfg.pool_max_fraud == 30
+    assert cfg.pool_sticky is True
+    assert cfg.pool_drop_fails == 0  # auto: >=24h -> 2, else 1
+    assert cfg.pool_country_fill == "pure"
+    assert cfg.pool_fill_per_country == 1
+    assert cfg.resi_pool_max_per_country == 3
+    assert cfg.resi_pool_max_total == 40
+    assert cfg.enable_direct_zmxoo is True
+    assert cfg.enable_direct_vpntaiwan is True
+    assert cfg.enable_direct_nirevil is True
+    assert cfg.enable_direct_ermaozi is True
+    assert cfg.enable_direct_4n0nymou3 is True
+    assert cfg.enable_direct_roosterkid is True
+    assert cfg.enable_direct_solispirit is False
+    assert cfg.direct_sample_cap == 350
+
+    # ProxyScrape v4 JSON 解析: 只留 socks5/http/https, 过滤 socks4 & 私网 IP, 读取 ip_data.countryCode
+    ps_payload = {
+        "proxies": [
+            {"protocol": "socks5", "ip": "119.93.87.10", "port": 1080, "ip_data": {"countryCode": "PH", "as": "AS9299 PLDT"}},
+            {"protocol": "http", "ip": "180.34.95.10", "port": 8080, "ip_data": {"countryCode": "JP", "as": "AS4713 OCN"}},
+            {"protocol": "socks4", "ip": "119.93.87.11", "port": 4145, "ip_data": {"countryCode": "PH"}},
+            {"protocol": "http", "ip": "192.168.1.5", "port": 8080, "ip_data": {"countryCode": "US"}},
+        ]
+    }
+    parsed = proxy_pool.parse_proxyscrape_v4_json(ps_payload)
+    assert [(x["protocol"], x["host"], x["port"], x["label_country"], x["pool_source"]) for x in parsed] == [
+        ("socks5", "119.93.87.10", 1080, "PH", "proxyscrape"),
+        ("http", "180.34.95.10", 8080, "JP", "proxyscrape"),
+    ]
+
+    # 确定性 md5(协议://ip:port) 抽样: 无论输入顺序如何, 每次抽到完全相同的 N 个
+    items = [
+        {"protocol": "http", "host": f"203.0.113.{i}", "port": 8000 + i}
+        for i in range(1, 51)
+    ]
+    sample_a = proxy_pool.sample_deterministic_md5(items, 10)
+    sample_b = proxy_pool.sample_deterministic_md5(list(reversed(items)), 10)
+    assert len(sample_a) == 10
+    assert [x["host"] for x in sample_a] == [x["host"] for x in sample_b]
+    # 确认按 md5 升序排列
+    md5s = [proxy_pool.sample_md5_key(x) for x in sample_a]
+    assert md5s == sorted(md5s)
+
+
+def test_purity_pure_node_definition_and_tor_t1_rejection(monkeypatch):
+    import asyncio
+
+    # 1. 住宅 + fraud<=30 + ipapi.is 无 proxy/vpn/tor/abuser -> 纯净, flags_checked=True
+    clean_res = {
+        "residential": "residential",
+        "purity": {
+            "fraud": 12,
+            "sources": {"ipapi_is": {"proxy": False, "vpn": False, "tor": False, "abuser": False}},
+        },
+    }
+    ev_clean = purity.evaluate_pure_node(clean_res, max_fraud=30)
+    assert ev_clean["is_pure"] is True and ev_clean["flags_checked"] is True
+
+    # 2. fraud=31 > POOL_MAX_FRAUD(30) -> 非纯净
+    high_f = dict(clean_res, purity={"fraud": 31, "sources": {"ipapi_is": {"proxy": False, "vpn": False, "tor": False, "abuser": False}}})
+    assert purity.evaluate_pure_node(high_f, max_fraud=30)["is_pure"] is False
+
+    # 3. ipapi.is 标任意 is_proxy / is_vpn / is_tor / is_abuser -> 非纯净
+    for flag_k in ("proxy", "vpn", "tor", "abuser"):
+        flagged = {
+            "residential": "residential",
+            "purity": {"fraud": 5, "sources": {"ipapi_is": {flag_k: True}}},
+        }
+        ev_f = purity.evaluate_pure_node(flagged, max_fraud=30)
+        assert ev_f["is_pure"] is False and ev_f["flags_checked"] is True
+
+    # 4. 机房即使 fraud=0 也非纯净
+    dc = {"residential": "datacenter", "purity": {"fraud": 0, "sources": {"ipapi_is": {"proxy": False}}}}
+    assert purity.evaluate_pure_node(dc, max_fraud=30)["is_pure"] is False
+
+    # 5. 无 ipapi.is 响应 (无 key 被限流) -> 仅按前两条判定, flags_checked=False
+    no_key = {"residential": "residential", "purity": {"fraud": 20, "sources": {"ip_api": {"hosting": False}}}}
+    ev_nk = purity.evaluate_pure_node(no_key, max_fraud=30)
+    assert ev_nk["is_pure"] is True and ev_nk["flags_checked"] is False
+
+    # 6. Cloudflare trace 返回 loc=T1 (Tor 出口) 必须直接丢弃
+    async def _fake_https_get(cand, host, path, **kw):
+        if cand["host"] == "180.34.95.1":
+            return {"ok": True, "status": 200, "body": "ip=180.34.95.1\nloc=T1\n", "cert_error": False}
+        return {"ok": True, "status": 200, "body": "ip=180.34.95.2\nloc=JP\n", "cert_error": False}
+
+    monkeypatch.setattr(proxy_pool, "https_get_via_proxy", _fake_https_get)
+    cands = [
+        {"node_id": "rp:tor", "protocol": "socks5", "host": "180.34.95.1", "port": 1080},
+        {"node_id": "rp:jp", "protocol": "socks5", "host": "180.34.95.2", "port": 1080},
+    ]
+    passed, cert_bad = asyncio.run(proxy_pool.exit_test_batch_async(cands))
+    assert cert_bad == []
+    assert [c["host"] for c in passed] == ["180.34.95.2"]
+
+
+def test_state_drop_fails_by_alive_hours_and_exit_ip_change_reset():
+    hist: dict = {}
+    t0 = 1_750_000_000
+
+    # 1. 短命节点 (alive_hours < 24): 连续 2 次 (>=10min) 发布, 失败 1 次即下线
+    state.record_resi_pool_outcome(hist, "rp:young", ok=True, now=t0, exit_ip="1.1.1.1")
+    r_pub = state.record_resi_pool_outcome(hist, "rp:young", ok=True, now=t0 + 1800, exit_ip="1.1.1.1")
+    assert r_pub["published"] is True and r_pub["alive_hours"] == 0.5
+    r_drop = state.record_resi_pool_outcome(hist, "rp:young", ok=False, now=t0 + 3600)
+    assert r_drop["published"] is False
+
+    # 2. 长寿节点 (alive_hours >= 24): 自动给 2 次连续失败宽限, 第 1 次失败仍保留, 第 2 次失败才下线
+    state.record_resi_pool_outcome(hist, "rp:vet", ok=True, now=t0, exit_ip="2.2.2.2")
+    for h in range(1, 26):
+        r_ok = state.record_resi_pool_outcome(hist, "rp:vet", ok=True, now=t0 + h * 3600, exit_ip="2.2.2.2")
+    assert r_ok["published"] is True and r_ok["alive_hours"] >= 24.0
+    r_f1 = state.record_resi_pool_outcome(hist, "rp:vet", ok=False, now=t0 + 26 * 3600)
+    assert r_f1["published"] is True and r_f1["fail_streak"] == 1  # 第 1 次失败宽限保留!
+    r_f2 = state.record_resi_pool_outcome(hist, "rp:vet", ok=False, now=t0 + 27 * 3600)
+    assert r_f2["published"] is False and r_f2["fail_streak"] == 2  # 第 2 次连续失败下线!
+
+    # 3. 出口 IP 变化 -> 当成新节点重新计时 (重置 alive_hours=0, published=False, exit_ip_changed=True)
+    state.record_resi_pool_outcome(hist, "rp:rot", ok=True, now=t0, exit_ip="3.3.3.3")
+    r_rot_pub = state.record_resi_pool_outcome(hist, "rp:rot", ok=True, now=t0 + 3600, exit_ip="3.3.3.3")
+    assert r_rot_pub["published"] is True and r_rot_pub["alive_hours"] == 1.0
+    r_changed = state.record_resi_pool_outcome(hist, "rp:rot", ok=True, now=t0 + 7200, exit_ip="4.4.4.4")
+    assert r_changed["exit_ip_changed"] is True
+    assert r_changed["published"] is False
+    assert r_changed["alive_hours"] == 0.0
+    assert r_changed["first_seen"] == t0 + 7200
+    assert r_changed["seen"] == 1
+
+
+def test_pool_sort_key_sticky_and_country_fill_replacement():
+    # 1. 排序键验证: 纯净 -> uptime_ratio 高 -> alive_hours 长 -> 欺诈分低 -> Q 高 -> 延迟低
+    n_pure_high_up = {"node_id": "a", "is_pure": True, "uptime_ratio": 0.95, "alive_hours": 10.0, "purity": {"fraud": 20}, "quality": 8, "latency_ms": 500}
+    n_pure_low_up = {"node_id": "b", "is_pure": True, "uptime_ratio": 0.80, "alive_hours": 40.0, "purity": {"fraud": 2}, "quality": 10, "latency_ms": 100}
+    n_pure_long = {"node_id": "c", "is_pure": True, "uptime_ratio": 0.95, "alive_hours": 30.0, "purity": {"fraud": 25}, "quality": 8, "latency_ms": 900}
+    n_pure_low_f = {"node_id": "d", "is_pure": True, "uptime_ratio": 0.95, "alive_hours": 30.0, "purity": {"fraud": 5}, "quality": 9, "latency_ms": 900}
+    n_nonpure = {"node_id": "e", "is_pure": False, "uptime_ratio": 1.0, "alive_hours": 100.0, "purity": {"fraud": 0}, "quality": 10, "latency_ms": 50}
+
+    ordered = sorted([n_nonpure, n_pure_low_up, n_pure_high_up, n_pure_long, n_pure_low_f], key=output.pool_node_sort_key)
+    assert [n["node_id"] for n in ordered] == ["d", "c", "a", "b", "e"]
+
+    # 2. POOL_STICKY=1: 已发布老纯净节点不被更快的新纯净节点挤掉; 但老非纯净节点会被新纯净节点立即替换!
+    old_pure = {"node_id": "old_p", "country_code": "JP", "is_pure": True, "was_published": True, "uptime_ratio": 0.8, "alive_hours": 5.0, "purity": {"fraud": 20}, "quality": 8, "latency_ms": 800}
+    new_pure = {"node_id": "new_p", "country_code": "JP", "is_pure": True, "was_published": False, "uptime_ratio": 1.0, "alive_hours": 2.0, "purity": {"fraud": 2}, "quality": 10, "latency_ms": 100}
+    sel_sticky, st_sticky = output.select_pool_nodes([old_pure, new_pure], max_per_country=1, max_total=5, fill_mode="pure", sticky=True)
+    assert [n["node_id"] for n in sel_sticky] == ["old_p"]
+    assert st_sticky["retained_old"] == 1 and st_sticky["replaced_old"] == 0
+
+    sel_nosticky, st_nosticky = output.select_pool_nodes([old_pure, new_pure], max_per_country=1, max_total=5, fill_mode="pure", sticky=False)
+    assert [n["node_id"] for n in sel_nosticky] == ["new_p"]
+    assert st_nosticky["replaced_old"] == 1
+
+    # 3. POOL_COUNTRY_FILL=pure vs fill + 纯净出现立即替换老 fill 节点
+    dc_de_1 = {"node_id": "de_dc1", "country_code": "DE", "is_pure": False, "was_published": True, "uptime_ratio": 0.9, "alive_hours": 12.0, "purity": {"fraud": 25}, "quality": 6, "latency_ms": 200}
+    dc_de_2 = {"node_id": "de_dc2", "country_code": "DE", "is_pure": False, "was_published": False, "uptime_ratio": 1.0, "alive_hours": 1.0, "purity": {"fraud": 10}, "quality": 7, "latency_ms": 150}
+    dc_de_badf = {"node_id": "de_bad", "country_code": "DE", "is_pure": False, "was_published": False, "uptime_ratio": 1.0, "alive_hours": 1.0, "purity": {"fraud": 60}, "quality": 4, "latency_ms": 100}
+
+    # pure 模式: DE 无纯净节点 -> 不发布
+    sel_pure, _ = output.select_pool_nodes([dc_de_1, dc_de_2, dc_de_badf], max_per_country=3, max_total=10, fill_mode="pure")
+    assert sel_pure == []
+
+    # fill 模式: DE 仅补 POOL_FILL_PER_COUNTRY=1 个 (且老 fill 优先于新 fill, fraud>45 丢弃)
+    sel_fill, st_fill = output.select_pool_nodes([dc_de_1, dc_de_2, dc_de_badf], max_per_country=3, max_total=10, fill_mode="fill", fill_per_country=1, max_fraud_fill=45, sticky=True)
+    assert [n["node_id"] for n in sel_fill] == ["de_dc1"]
+    assert sel_fill[0]["is_fill"] is True
+    assert st_fill["fill_count"] == 1 and st_fill["retained_old"] == 1
+
+    # 出现 DE 纯净新节点 -> 立即替换老 fill 节点 (即使 POOL_STICKY=1)!
+    pure_de = {"node_id": "de_pure", "country_code": "DE", "is_pure": True, "was_published": False, "uptime_ratio": 0.9, "alive_hours": 1.0, "purity": {"fraud": 15}, "quality": 9, "latency_ms": 300}
+    sel_rep, st_rep = output.select_pool_nodes([dc_de_1, pure_de], max_per_country=3, max_total=10, fill_mode="fill", fill_per_country=1, max_fraud_fill=45, sticky=True)
+    assert [n["node_id"] for n in sel_rep] == ["de_pure"]
+    assert sel_rep[0]["is_fill"] is False
+    assert st_rep["replaced_old"] == 1 and st_rep["fill_count"] == 0 and st_rep["pure_count"] == 1
+
+
+def test_direct_multisource_deterministic_sampling_and_fill_mode(monkeypatch, tmp_path):
+    # 1. 注释行 (# / //) 过滤 (NiREvil / 4n0nymou3 格式) + 确定性 DIRECT_SAMPLE_CAP 抽样
+    raw_txt = "# profile-title: base64:abc\n//profile-title: base64:xyz\nvless://11111111-2222-3333-4444-555555555555@1.1.1.1:443?type=tcp&security=tls#a\n"
+    links = direct._decode_maybe_base64_links(raw_txt)
+    assert len(links) == 1 and links[0].startswith("vless://")
+
+    sample_pool = [{"node_id": f"dir:{i:04x}", "host": f"1.2.3.{i}"} for i in range(1, 30)]
+    s1 = direct.sample_direct_source_items(sample_pool, 5)
+    s2 = direct.sample_direct_source_items(list(reversed(sample_pool)), 5)
+    assert [x["node_id"] for x in s1] == [x["node_id"] for x in s2] == [f"dir:{i:04x}" for i in range(1, 6)]
+
+    # 2. POOL_COUNTRY_FILL=fill 在直连模式点亮多国机房节点 (每国补 1 个 fraud<=45), 不设 DIRECT_RESIDENTIAL_ONLY 时自动跟随
+    cfg_fill = config.load_config(
+        env={
+            "CHECK_WORKER": "https://w.example/check?sstp=vpn:vpn@",
+            "PUBLIC_DIR": str(tmp_path / "fill"),
+            "ENABLE_DIRECT_NODES": "1",
+            "POOL_COUNTRY_FILL": "fill",
+            "POOL_FILL_PER_COUNTRY": "1",
+            "MAX_FRAUD_SCORE": "45",
+            "DIRECT_SUB_B64": "0",
+        }
+    )
+    assert cfg_fill.direct_fill_mode == "fill"
+
+    # 若显式设 DIRECT_RESIDENTIAL_ONLY=1, 等价于直连部分强制 pure
+    cfg_force_pure = config.load_config(
+        env={
+            "CHECK_WORKER": "https://w.example/check?sstp=vpn:vpn@",
+            "ENABLE_DIRECT_NODES": "1",
+            "POOL_COUNTRY_FILL": "fill",
+            "DIRECT_RESIDENTIAL_ONLY": "1",
+        }
+    )
+    assert cfg_force_pure.direct_fill_mode == "pure"
+
+    raw_cands = []
+    for idx, (ip_s, cc_s) in enumerate([("45.10.1.1", "DE"), ("45.10.1.2", "DE"), ("45.20.1.1", "AE")]):
+        ln = f"anytls://pw{idx}@{ip_s}:443/?sni=s{idx}.example.com#n{idx}"
+        p = direct.link_to_clash(ln)
+        raw_cands.append({
+            "node_id": direct.direct_node_id(p), "direct_source": "nirevil", "protocol": "anytls",
+            "transport": "tcp", "host": ip_s, "port": 443, "link": ln, "proxy": p, "_cc": cc_s,
+        })
+
+    monkeypatch.setattr(direct, "ensure_mihomo_binary", lambda c: "/fake/mihomo")
+    monkeypatch.setattr(direct, "collect_direct_candidates", lambda c, s: (list(raw_cands), {}))
+    monkeypatch.setattr(
+        direct,
+        "probe_via_mihomo",
+        lambda mbin, items, **kw: [
+            dict(it, success=True, status="success", latency_ms=150, worker_latency_ms=150,
+                 country_code=it["_cc"], country=it["_cc"], exit={"ip": it["host"], "country_code": it["_cc"], "country": it["_cc"]})
+            for it in items
+        ],
+    )
+
+    def _fake_ann(items, hist, c):
+        for it in items:
+            it["purity"] = {"schema": 2, "fraud": 20, "purity": 80, "asn": 14061, "org": "DigitalOcean", "sources": {"ip_api": {"asn": 14061, "hosting": True}}}
+            it["residential"] = "datacenter"
+            it["quality"] = 6
+            it["quality_100"] = 62
+        return len(items)
+
+    monkeypatch.setattr(purity, "annotate", _fake_ann)
+    t0 = 1_750_000_000
+    _, _, st1 = direct.collect_and_verify(cfg_fill, checker.make_session(2), {}, "", {}, now=t0)
+    txt2, sec2, _ = direct.collect_and_verify(cfg_fill, checker.make_session(2), st1, "", {}, now=t0 + 3600)
+    assert txt2 is not None
+    # DE 有 2 个机房节点但 fill 每国只补 1 个 + AE 补 1 个 -> 共 2 个国家被点亮!
+    assert sec2["stats"]["published"] == 2
+    assert sec2["stats"]["published_fill"] == 2
+    assert {n["exit_country"] for n in sec2["nodes"]} == {"DE", "AE"}
+    assert all(n["is_fill"] is True and n["is_pure"] is False for n in sec2["nodes"])
+

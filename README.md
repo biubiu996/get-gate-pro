@@ -15,8 +15,8 @@
 | **偏好地区 & 台湾节点观测** | 台湾节点稀缺容易被日韩大池在复检/总量轮转阶段挤掉 | 新增 `PREFER_COUNTRIES=TW,JP,KR` 贯穿复检与精选全流程；每轮日志与 `data.json` 记录 `stats.tw_counts`（原始 / 判定 / 精选） |
 | **轻量 Mihomo & 可选固定落地** | 第三方订阅转换动辄 2 万行规则 + 百节点 `load-balance` 导致 Clash 卡顿 | 原生输出 `clash.yaml`（`.mrs` 二进制规则 + 零泄露 DoH + AI/流媒体高危区隔离 + 微信/国内直连），并预留可选 **`STATIC_LANDING` + `dialer-proxy` 链式固定落地**（不配时零侵入） |
 | **可选 `vpntaiwan` 台湾家宽补池** | VPN Gate 经常长时间无台湾节点，而公开订阅里大量云厂商 IP 冒充“台湾” | 默认关闭（`ENABLE_VPNTAIWAN=0`）；开启后只收 Worker 可直拨协议（`socks5` / `http` / `https` / `turn`），DoH 解析 + 严格 ASN 白名单（台湾 HiNet 等 12 个家宽 ASN 优先，剔除 Google/阿里云/GTHost/CF 等云 ASN）+ 必须走 `CHECK_WORKER` 全链实测与出口复验，保留原域名、标注公开订阅且不排默认首位 |
-| **可选 5 源统一住宅代理池** | 免费代理 75% 端口不通、10s 超时会漏杀 90% 活节点、标签准确率不一、且半小时失活率高 | 新增 `sources/proxy_pool.py`（默认关闭 `ENABLE_RESI_POOL=0`），按独立开关接入实测覆盖率最高的 5 源（`proxifly` 9 国 / `monosans` / `trio666` / `dpangestuw` / 可选 `gfpcom` HTTP），统一 9 国池（`TW,JP,KR,HK,SG,PH,TR,DE,BO`）+ `ipdeny` 24h 缓存 CIDR 预筛 + `asyncio` 500 并发 TCP 预筛(4s) + 严格 TLS 证书校验出口测试(30s, 证书异常即拉黑 24h) + 自有 Worker 全链复测 + 严格 ASN 白名单（含 HK/PH/TR/DE/BO）+ 可选 AI 三站检测（`SITE_CHECK=1`）；连续 2 次（间隔 `>=10min`）才发布，失败 1 次下线，每国上限 3 / 总上限 12，沿用统一 `国家-类型-序号-F-Q` 命名 |
-| **可选直连协议节点订阅** | VLESS / Trojan / AnyTLS / Reality / Hysteria2 / SS / VMess 无法走 CF Worker 拨号，但公开源里存在稳定的台湾 HiNet 真家宽 | 新增 `direct.py`（默认关闭 `ENABLE_DIRECT_NODES=0`），接入 `zmxoo.xyz`（默认开）与 `vpntaiwan`（默认关）；仅用固定版本 `mihomo`（`v1.19.34`）作本地临时测活工具（不开 TUN、不做链式代理），以真实出口 IP 走相同 `classify_network` + `purity` 评估 + `DIRECT_RESIDENTIAL_ONLY=1` + 连续 2 次发布；独立输出 `nodes-direct.txt`（绝不混入 `nodes.txt`/`nodes-lite.txt`/`clash.yaml`，且共享同一套 `国家-类型-序号-F-Q` 连续编号） |
+| **可选全球免费 Worker 落地池** | 免费代理 75% 端口不通、10s 超时会漏杀 90% 活节点、标签准确率不一，且单次抽样无法积累历史可用率 | 新增 `sources/proxy_pool.py`（默认关闭 `ENABLE_RESI_POOL=0`），按“纯净 + 长期可用”优先默认接入 `proxifly` 国家文件、`monosans`、`proxyscrape v4 API`（`trio666`/`dpangestuw`/`gfpcom` 默认关，可按需开启）；`POOL_COUNTRIES` 默认 `*`（全球），每源按 `md5(协议://ip:port)` 确定性抽样 `POOL_SAMPLE_CAP=700`；经 `asyncio` 500 并发 TCP 预筛(4s) → 严格 TLS 证书校验 `cdn-cgi/trace`(30s, 丢弃 Tor `loc=T1`, 证书异常拉黑 24h) → 自有 Worker 全链复测 → 严格 ASN 白名单 + `POOL_MAX_FRAUD=30` + `ipapi.is` 纯净判定 + 可选全国家 `SITE_CHECK=1`；连续 2 次（间隔 `>=10min`）上线，`POOL_STICKY=1` 老节点不被普通新节点挤掉，`POOL_DROP_FAILS` 长寿节点（`>=24h`）容忍 2 次失败，支持 `POOL_COUNTRY_FILL=pure|fill` 点亮全球国家，每国上限 3 / 总上限 40 |
+| **可选多源直连协议节点订阅** | VLESS / Trojan / AnyTLS / Reality / Hysteria2 / SS / VMess 无法走 CF Worker 拨号，但公开源里既有台湾/韩国住宅也有高稳全球多国节点 | 新增 `direct.py`（默认关闭 `ENABLE_DIRECT_NODES=0`），默认接入 `zmxoo.xyz`、`vpntaiwan`、`NiREvil/vless`、`ermaozi`、`4n0nymou3`、`roosterkid`（`SoliSpirit` 按国目录默认关），每源按节点 key 确定性抽样 `DIRECT_SAMPLE_CAP=350`；仅用固定版本 `mihomo`（`v1.19.34`）作本地临时测活工具（不开 TUN、不做链式代理），以真实出口 IP 走相同 `classify_network` + `purity` + 统一发布规则（`POOL_MAX_FRAUD` / `POOL_STICKY` / `POOL_DROP_FAILS` / `POOL_COUNTRY_FILL`）；独立输出 `nodes-direct.txt`（绝不混入 `nodes.txt`/`nodes-lite.txt`/`clash.yaml`，且共享同一套 `国家-类型-序号-F-Q` 连续编号） |
 
 ---
 
@@ -117,7 +117,7 @@ PUBLIC_DIR=/tmp/get-gate-out CHECK_WORKER="https://your-worker.workers.dev/check
 | `PREFER_COUNTRIES` | Variable | `TW,JP,KR` | 偏好国家优先级（贯穿复检与精选；留空保持默认，设 `none` 清空） |
 | `STABILITY_WINDOW_HOURS` | Variable | `72` | 节点/出口 IP 历史在线率与延迟波动窗口（小时，范围 `24`–`168`） |
 | `IPINFO_TOKEN` | Secret | 空 | 可选免费档 ipinfo.io Token（缺省自动跳过） |
-| `IPAPI_IS_KEY` | Secret | 空 | 可选 ipapi.is Key（缺省走免费每日额度，遇 402/429 自动熔断） |
+| `IPAPI_IS_KEY` | Secret | 空 | 可选 ipapi.is API Key（强烈建议在启用代理池/直连“纯净节点”判定时配置）。不带 key 时 ipapi.is 免费额度很快触发限流并返回空；无 key 或被限流时纯净判定自动降级为仅检查“住宅 + `fraud <= POOL_MAX_FRAUD`”，并在 `data.json` 标记 `flags_checked: false` |
 | `IP_API_RPM` | env | `30` | `ip-api.com` 免费单查速率限制（次/分钟，最高 45） |
 | `RDNS_TIMEOUT` | env | `1.5` | 反向 DNS（PTR）短超时秒数 |
 | `EDT_DOMAIN` / `EDT_UUID` / `EDT_WS_PATH` | Secret | 空 / 空 / `/` | 配置后直出原生轻量 `clash.yaml` |
@@ -139,16 +139,23 @@ PUBLIC_DIR=/tmp/get-gate-out CHECK_WORKER="https://your-worker.workers.dev/check
 | `VPNTAIWAN_COUNTRIES` | Variable | `TW,JP,KR` | `vpntaiwan` 允许的家宽目标地区（台湾优先） |
 | `VPNTAIWAN_MAX_FAILS` | env | `3` | `vpntaiwan` 单个落地连续验证失败达到该次数自动下线 |
 | `EXTRA_BAD_ASNS` | Variable | 空 | 逗号分隔的额外云厂商/机房黑名单 ASN（在内置 Google/Alibaba/GTHost/CF 等基础上追加） |
-| `ENABLE_RESI_POOL` | Variable | `0` | 5 源统一住宅代理池总开关（默认关闭，`0` 时输出逐字节不变；需配 `CHECK_WORKER`/`DOMAIN`） |
-| `ENABLE_PROXIFLY` / `ENABLE_MONOSANS` / `ENABLE_TRIO666` / `ENABLE_DPANGESTUW` / `ENABLE_GFPCOM` | Variable | `1` / `1` / `1` / `1` / `0` | 5 源住宅代理池各源独立开关（`gfpcom` 约 55 万行，默认关，主要出 TR） |
-| `RESI_POOL_COUNTRIES` | Variable | `TW,JP,KR,HK,SG,PH,TR,DE,BO` | 统一住宅代理池目标 9 国（最终按 Worker 出口 IP 国家归类） |
-| `POOL_SAMPLE_CAP` | Variable | `1500` | 单一大源（`trio666`、`dpangestuw`、`gfpcom`）每国每轮随机抽样上限 |
-| `RESI_POOL_MAX_PER_COUNTRY` / `RESI_POOL_MAX_TOTAL` | Variable | `3` / `12` | 住宅代理池单国发布上限与总发布上限 |
-| `SITE_CHECK` | Variable | `0` | 设为 `1` 时对住宅池出口检测 `chatgpt.com`/`gemini.google.com`/`claude.ai`（仅淘汰明确封区，CF 403 挑战页只记录不淘汰） |
+| `ENABLE_RESI_POOL` | Variable | `0` | 全球免费 Worker 落地池总开关（默认关闭，`0` 时输出逐字节不变；需配 `CHECK_WORKER`/`DOMAIN`） |
+| `ENABLE_PROXIFLY` / `ENABLE_MONOSANS` / `ENABLE_PROXYSCRAPE` | Variable | `1` / `1` / `1` | 全球 Worker 落地池默认开启的 3 个高质源（`proxifly` 国家文件 / `monosans` / `proxyscrape v4 API`） |
+| `ENABLE_TRIO666` / `ENABLE_DPANGESTUW` / `ENABLE_GFPCOM` | Variable | `0` / `0` / `0` | 可选大池补充源（默认关闭；仅在定向挖掘 PH/TR 时建议开启） |
+| `POOL_COUNTRIES` | Variable | `*` | Worker 落地池目标国家（`*` 表示全球，最终以出口 IP 国家归类；排序沿用 `PREFER_COUNTRIES`） |
+| `POOL_SAMPLE_CAP` | Variable | `700` | 每个 Worker 源每轮确定性抽样上限（按 `md5(协议://ip:port)` 排序取前 N，保证跨轮可算历史可用率） |
+| `POOL_MAX_FRAUD` | Variable | `30` | 代理池与直连“纯净节点”欺诈分上限（SSTP 仍沿用 `MAX_FRAUD_SCORE=45`） |
+| `POOL_STICKY` | Variable | `1` | 老节点防挤占开关：已发布且仍通过的老节点优先占名额，仅允许纯净新节点替换非纯净老节点 |
+| `POOL_DROP_FAILS` | Variable | 自动（`>=24h` 给 `2`，其余 `1`） | 已发布节点连续失败下线阈值；显式设正整数可覆盖默认动态策略 |
+| `POOL_COUNTRY_FILL` / `POOL_FILL_PER_COUNTRY` | Variable | `pure` / `1` | `pure` 仅发布纯净节点；设为 `fill` 时，某国无纯净节点允许补 `POOL_FILL_PER_COUNTRY` 个欺诈分 `<= MAX_FRAUD_SCORE` 的机房/未知节点点亮该国（出现纯净节点时立即替换） |
+| `RESI_POOL_MAX_PER_COUNTRY` / `RESI_POOL_MAX_TOTAL` | Variable | `3` / `40` | Worker 落地池单国发布上限与全球总发布上限 |
+| `SITE_CHECK` | Variable | `0` | 设为 `1` 时对所有国家出口统一检测 `chatgpt.com`/`gemini.google.com`/`claude.ai`（仅淘汰明确封区，CF 403 挑战页只记录不淘汰） |
 | `CHECK_WORKER_BASE` | Secret/env | 自动从 `CHECK_WORKER` 推导 | Worker 基址（去掉 query），供 `socks5`/`http`/`https` 全链复测使用，不破坏 SSTP 原逻辑 |
 | `ENABLE_DIRECT_NODES` | Variable | `0` | 直连协议节点总开关（默认关闭，`0` 时不下载不启动 `mihomo`、不生成 `nodes-direct.txt`；开启后绝不影响 `nodes.txt`/`nodes-lite.txt`/`clash.yaml`） |
-| `ENABLE_DIRECT_ZMXOO` / `ENABLE_DIRECT_VPNTAIWAN` | Variable | `1` / `0` | 直连节点源独立开关（`zmxoo.xyz` 默认开，`vpntaiwan` 默认关） |
-| `DIRECT_RESIDENTIAL_ONLY` | Variable | `1` | 直连节点默认仅发布经出口 IP 确认的真住宅（防止大量机房节点混入） |
+| `ENABLE_DIRECT_ZMXOO` / `ENABLE_DIRECT_VPNTAIWAN` / `ENABLE_DIRECT_NIREVIL` / `ENABLE_DIRECT_ERMAOZI` / `ENABLE_DIRECT_4N0NYMOU3` / `ENABLE_DIRECT_ROOSTERKID` | Variable | 均默认 `1` | 直连协议默认开启的 6 个长期高稳源 |
+| `ENABLE_DIRECT_SOLISPIRIT` | Variable | `0` | 可选按国家目录拉取 `SoliSpirit/v2ray-configs`（每国最多 12 条，目录列表缓存 24h） |
+| `DIRECT_SAMPLE_CAP` | Variable | `350` | 每个直连源每轮按节点 key 确定性排序的抽样上限 |
+| `DIRECT_RESIDENTIAL_ONLY` | Variable | 跟随 `POOL_COUNTRY_FILL` | 设为 `1` 等价于直连部分强制 `POOL_COUNTRY_FILL=pure`；未设时统一跟随 `POOL_COUNTRY_FILL` |
 | `DIRECT_SUB_B64` | Variable | `1` | 直连订阅 `nodes-direct.txt` 默认采用标准 Base64 编码输出（兼容 Mihomo/Clash/Shadowrocket/v2rayN，不暴露明文链接） |
 | `MIHOMO_VERSION` | Variable | `v1.19.34` | Actions 临时下载 `mihomo` 检测工具的固定版本号（仅测活使用，不做链式、不写入产物） |
 
