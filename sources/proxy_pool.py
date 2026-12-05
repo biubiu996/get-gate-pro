@@ -34,6 +34,7 @@ import struct
 import tempfile
 import time
 from collections import defaultdict
+from dataclasses import replace
 from typing import Any
 
 import certifi
@@ -72,6 +73,11 @@ _BONUS_RDNS_PATTERNS = (
     re.compile(r"(?:^|\.)dynamic-ip\.hinet\.net$", re.I),
     re.compile(r"(?:^|\.)hinet-ip\.hinet\.net$", re.I),
     re.compile(r"(?:^|\.)ocn\.ne\.jp$", re.I),
+    re.compile(r"(?:^|\.)pldt\.net$", re.I),
+    re.compile(r"(?:^|\.)globe\.com\.ph$", re.I),
+    re.compile(r"(?:^|\.)convergeict\.com$", re.I),
+    re.compile(r"(?:^|\.)(?:ttnet|turktelekom)\.com\.tr$", re.I),
+    re.compile(r"(?:^|\.)netvigator\.com$", re.I),
 )
 _GEO_BLOCK_PATTERNS = (
     re.compile(r"not\s+available\s+in\s+your\s+(?:country|region)", re.I),
@@ -878,6 +884,76 @@ async def check_ai_sites_batch_async(
 # ---------------------------------------------------------------------------
 
 
+def _has_true_hosting_or_abuser(item: dict[str, Any], exit_rdns: str | None) -> tuple[bool, bool]:
+    """区分公开家宽代理的 proxy=True 与真正的机房/托管/滥用标记."""
+    exit_info = item.get("exit") if isinstance(item.get("exit"), dict) else {}
+    pur = item.get("purity") if isinstance(item.get("purity"), dict) else {}
+    sources = pur.get("sources") if isinstance(pur.get("sources"), dict) else {}
+
+    has_hosting = bool(exit_info.get("is_datacenter"))
+    has_abuser = False
+    for k in ("ip_api", "ipapi_is", "ipinfo"):
+        src = sources.get(k)
+        if not isinstance(src, dict):
+            continue
+        if src.get("hosting") is True or src.get("datacenter") is True:
+            has_hosting = True
+        if str(src.get("type") or "").lower() in ("hosting", "datacenter", "education"):
+            has_hosting = True
+        if src.get("abuser") is True:
+            has_abuser = True
+        ab_score = src.get("abuser_score")
+        if isinstance(ab_score, (int, float)) and ab_score >= 0.05:
+            has_abuser = True
+
+    rdns_l = (exit_rdns or "").strip().rstrip(".").lower()
+    if rdns_l and any(pat.search(rdns_l) for pat in checker._BAD_RDNS_PATTERNS):
+        has_hosting = True
+    return has_hosting, has_abuser
+
+
+def reconcile_open_residential_proxy(
+    item: dict[str, Any],
+    exit_asn: int | None,
+    exit_rdns: str | None,
+    extra_bad_asns: frozenset[int] = frozenset(),
+) -> bool:
+    """开放家宽代理 (如菲律宾 PLDT AS9299) 仅因 proxy=True 触发多源 dc_votes 时纠偏为 residential.
+
+    严格边界:
+      - 必须命中白名单家宽 ASN (且不在 BAD_ASNS / extra_bad_asns)
+      - 任何源只要报 hosting/datacenter/education 或 rDNS 命中机房/学术网, 绝不放行
+      - 明确 abuser 标记或 Scamalytics 高欺诈分不会被压低
+    """
+    if not vpntaiwan.is_residential_whitelist_asn(exit_asn, extra_bad_asns):
+        return False
+    has_hosting, has_abuser = _has_true_hosting_or_abuser(item, exit_rdns)
+    if has_hosting:
+        return False
+
+    item["residential"] = "residential"
+    pur = item.get("purity")
+    if isinstance(pur, dict) and not has_abuser:
+        sources = pur.get("sources") if isinstance(pur.get("sources"), dict) else {}
+        proxy_flagged = any(
+            isinstance(sources.get(k), dict) and bool(sources[k].get("proxy"))
+            for k in ("ip_api", "ipapi_is", "ipinfo")
+        )
+        # 若因开放代理的 proxy=True 被拉高 signal_fraud (68-92) 或误标 datacenter,
+        # 在确认零 hosting/datacenter/abuser 的前提下按开放家宽口径重算欺诈分 (高 Scamalytics 仍保留高分)
+        scam = pur.get("scamalytics")
+        if pur.get("network_type") == "datacenter" or proxy_flagged:
+            base_signal = 24.0
+            combined = (0.60 * float(scam) + 0.40 * base_signal) if isinstance(scam, (int, float)) else base_signal
+            fraud_int = max(0, min(100, int(round(combined))))
+            pur["fraud"] = fraud_int
+            pur["purity"] = max(0, min(100, 100 - fraud_int))
+            pur["network_type"] = "residential"
+    item["quality_100"] = purity.quality_score_100(item)
+    item["quality"] = purity.quality_score(item)
+    return True
+
+
 def collect_and_verify(
     cfg: Config,
     session: requests.Session,
@@ -990,9 +1066,33 @@ def collect_and_verify(
         matrix[(c["pool_source"], c["label_country"])]["exit_ok"] += 1
 
     # 4. 阶段 3: 调用自有 Worker 全链复测 (`{CHECK_WORKER_BASE}/check?{proto}={host:port}`)
-    worker_results = checker.check_all(exit_passed, session, cfg) if exit_passed else []
-    checker.filter_usable_results(worker_results, {}, cfg)
-    purity.annotate(worker_results, [], cfg)
+    # 免费住宅代理 (尤其 PH/TR) 响应常在 5~10s, 不应套用 SSTP 的 5600ms/1200ms 抖动门槛与单轮双采样;
+    # 稳定性由下方跨轮 "连续 2 次且间隔 >=10min" + "失败 1 次即下线" 严格把关.
+    worker_cfg = replace(
+        cfg,
+        check_samples=1,
+        check_retries=max(1, cfg.check_retries),
+        check_timeout=max(cfg.check_timeout, 25.0),
+        max_worker_latency_ms=max(cfg.max_worker_latency_ms, 10000),
+        max_jitter_ms=0,
+    )
+    worker_results = checker.check_all(exit_passed, session, worker_cfg) if exit_passed else []
+    checker.filter_usable_results(worker_results, {}, worker_cfg)
+
+    # 仅对 Worker 通过且 ASN 未命中已知机房黑名单/符合白名单(或 ASN 缺失待补查)的候选调用 purity.annotate,
+    # 避免 80+ 机房代理耗尽 purity_max_new / ipapi.is 额度而挤掉 PH/TR/TW 等真家宽!
+    purity_targets: list[dict[str, Any]] = []
+    for item in worker_results:
+        if not item.get("success"):
+            continue
+        ex = item.get("exit") or {}
+        if not ex.get("ip"):
+            continue
+        ex_asn = checker.parse_asn(ex.get("asn"))
+        if ex_asn is None or vpntaiwan.is_residential_whitelist_asn(ex_asn, cfg.extra_bad_asns):
+            purity_targets.append(item)
+    if purity_targets:
+        purity.annotate(purity_targets, [], worker_cfg)
 
     resi_candidates: list[dict[str, Any]] = []
     worker_ok_ids: set[str] = set()
@@ -1021,7 +1121,7 @@ def collect_and_verify(
         # 严格家宽 ASN 白名单判定 (命中 BAD_ASNS / 非白名单一律拒绝, 绝不"非机房即家宽"!)
         if not vpntaiwan.is_residential_whitelist_asn(exit_asn, cfg.extra_bad_asns):
             continue
-        if item.get("residential") != "residential":
+        if not reconcile_open_residential_proxy(item, exit_asn, exit_rdns, cfg.extra_bad_asns):
             continue
         if allowed_cc and exit_cc not in allowed_cc:
             continue

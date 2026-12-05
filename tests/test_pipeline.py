@@ -1299,6 +1299,109 @@ def test_proxy_pool_publish_state_machine_blacklist_and_unified_naming(monkeypat
     assert "resi_pool_state" not in base_data
 
 
+def test_proxy_pool_ph_pldt_slow_worker_and_open_proxy_reconciliation(monkeypatch):
+    # 1. 菲律宾 PLDT (AS9299, hosting=False) 即使双源标 proxy=True 也不应误判机房; 真实 hosting/abuser 仍拒绝
+    pldt_item = {
+        "host": "210.213.204.76",
+        "port": 9999,
+        "exit": {"ip": "210.213.204.76", "asn": 9299, "country_code": "PH", "is_datacenter": False},
+        "residential": "datacenter",
+        "worker_latency_ms": 7200,
+        "purity": {
+            "schema": 2,
+            "fraud": 92,
+            "purity": 8,
+            "scamalytics": 4,
+            "network_type": "datacenter",
+            "sources": {
+                "ip_api": {"asn": 9299, "hosting": False, "proxy": True},
+                "ipapi_is": {"asn": 9299, "datacenter": False, "proxy": True, "abuser": False, "type": "isp"},
+            },
+        },
+    }
+    assert proxy_pool.reconcile_open_residential_proxy(pldt_item, 9299, "210.213.204.76.pldt.net") is True
+    assert pldt_item["residential"] == "residential"
+    assert pldt_item["purity"]["fraud"] <= 20
+    assert proxy_pool.has_rdns_bonus("210.213.204.76.pldt.net") is True
+
+    # 真实托管机房即使混用白名单 ASN 也必须拒绝
+    hosting_item = {
+        "exit": {"ip": "1.2.3.4", "asn": 9299, "is_datacenter": False},
+        "purity": {"sources": {"ip_api": {"asn": 9299, "hosting": True, "proxy": True}}},
+    }
+    assert proxy_pool.reconcile_open_residential_proxy(hosting_item, 9299, None) is False
+
+    # 2. 7200ms 菲律宾 PLDT 代理不被 SSTP 5600ms 延迟门控误杀, 且非白名单机房不占用 purity.annotate 配额
+    t0 = 1_750_000_000
+    nid_ph = proxy_pool.proxy_key("http", "210.213.204.76", 9999)
+    nid_dc = proxy_pool.proxy_key("http", "140.82.1.1", 8080)
+    cands = [
+        {"node_id": nid_dc, "protocol": "http", "host": "140.82.1.1", "port": 8080, "link": "http://140.82.1.1:8080", "ip": "140.82.1.1", "label_country": "SG", "pool_source": "proxifly"},
+        {"node_id": nid_ph, "protocol": "http", "host": "210.213.204.76", "port": 9999, "link": "http://210.213.204.76:9999", "ip": "210.213.204.76", "label_country": "PH", "pool_source": "proxifly"},
+    ]
+    pre_hist = {nid_ph: {"recent": [[t0, 1]], "consecutive_ok": 1, "first_ok_ts": t0, "published": False, "last": t0}}
+
+    cfg_ph = config.load_config(env={"CHECK_WORKER": "https://w.example/check?sstp=vpn:vpn@", "ENABLE_RESI_POOL": "1"})
+    monkeypatch.setattr(proxy_pool, "fetch_all_sources", lambda c, s, cidr_index=None: list(cands))
+
+    async def _tcp(items, **kw):
+        return list(items)
+
+    async def _ex(items, **kw):
+        return [dict(c, trace_exit_ip=c["host"], trace_exit_loc=c["label_country"]) for c in items], []
+
+    monkeypatch.setattr(proxy_pool, "tcp_prefilter_async", _tcp)
+    monkeypatch.setattr(proxy_pool, "exit_test_batch_async", _ex)
+
+    seen_worker_cfg = {}
+
+    def _fake_worker(items, sess, wcfg):
+        seen_worker_cfg["samples"] = wcfg.check_samples
+        seen_worker_cfg["max_lat"] = wcfg.max_worker_latency_ms
+        out = []
+        for c in items:
+            r = dict(c)
+            if c["node_id"] == nid_ph:
+                r.update({
+                    "success": True, "status": "success", "worker_latency_ms": 7200, "latency_ms": 7200,
+                    "jitter_ms": 1800, "residential": "datacenter",
+                    "exit": {"ip": "210.213.204.76", "asn": 9299, "country_code": "PH", "org": "PLDT", "is_datacenter": False},
+                })
+            else:
+                r.update({
+                    "success": True, "status": "success", "worker_latency_ms": 900, "latency_ms": 900,
+                    "jitter_ms": 10, "residential": "datacenter",
+                    "exit": {"ip": "140.82.1.1", "asn": 14061, "country_code": "SG", "org": "DigitalOcean", "is_datacenter": True},
+                })
+            out.append(r)
+        return out
+
+    annotated_ips = []
+
+    def _fake_annotate(items, h, c):
+        for it in items:
+            annotated_ips.append(it["exit"]["ip"])
+            it["purity"] = {
+                "schema": 2, "fraud": 68, "purity": 32, "scamalytics": 4, "network_type": "datacenter",
+                "rdns": "210.213.204.76.pldt.net",
+                "sources": {"ip_api": {"asn": 9299, "hosting": False, "proxy": True}},
+            }
+            it["residential"] = "datacenter"
+        return len(items)
+
+    monkeypatch.setattr(checker, "check_all", _fake_worker)
+    monkeypatch.setattr(purity, "annotate", _fake_annotate)
+
+    published, _ = proxy_pool.collect_and_verify(cfg_ph, checker.make_session(2), {"history": pre_hist}, [], now=t0 + 1800)
+    assert seen_worker_cfg["samples"] == 1 and seen_worker_cfg["max_lat"] >= 10000
+    assert annotated_ips == ["210.213.204.76"]  # DigitalOcean 机房不消耗 purity 配额!
+    assert len(published) == 1
+    assert published[0]["country_code"] == "PH"
+    assert published[0]["residential"] == "residential"
+    assert published[0]["rdns_bonus"] is True
+    assert published[0]["purity"]["fraud"] <= 20
+
+
 def test_direct_link_to_clash_and_remark_rewrite():
     # 1. VLESS: tcp / ws / grpc / xhttp / reality
     v_tcp = direct.link_to_clash(
