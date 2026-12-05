@@ -64,6 +64,19 @@ DIRECT_4N0NYMOU3_URL = "https://raw.githubusercontent.com/4n0nymou3/multi-proxy-
 DIRECT_ROOSTERKID_URL = "https://raw.githubusercontent.com/roosterkid/openproxylist/main/V2RAY_RAW.txt"
 DIRECT_SOLISPIRIT_API = "https://api.github.com/repos/SoliSpirit/v2ray-configs/contents/Countries"
 DIRECT_SOLISPIRIT_RAW = "https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/main/Countries/{filename}"
+DIRECT_AU1RXX_BASE = "https://raw.githubusercontent.com/Au1rxx/free-vpn-subscriptions/main/output"
+DIRECT_AU1RXX_MANIFEST_URL = f"{DIRECT_AU1RXX_BASE}/manifest.json"
+DIRECT_AU1RXX_TOP_URL = f"{DIRECT_AU1RXX_BASE}/v2ray-base64.txt"
+DIRECT_AU1RXX_ALL_VERIFIED_URL = f"{DIRECT_AU1RXX_BASE}/all-verified/v2ray-base64-0001.txt"
+DIRECT_AU1RXX_NETWORK_ISP_URL = f"{DIRECT_AU1RXX_BASE}/network/isp/v2ray-base64-0001.txt"
+DIRECT_AU1RXX_COUNTRY_TEMPLATE = f"{DIRECT_AU1RXX_BASE}/country/{{cc}}/v2ray-base64-0001.txt"
+# 缺口国 + TW (Au1rxx country-gap 全量测, 覆盖 TW 住宅与常规源稀缺国家如 CZ/IL/NO 等)
+AU1RXX_DEFAULT_GAP_COUNTRIES: tuple[str, ...] = (
+    "TW", "CZ", "IL", "NO", "HU", "SK", "UA", "MD", "BA", "MK", "NZ", "KG",
+    "TJ", "TM", "AZ", "GE", "AM", "PK", "BD", "NP", "LK", "MM", "KH", "LA",
+    "EC", "BO", "PY", "UY", "DK", "IS", "IE", "HR", "RS", "SI", "GR", "PT",
+    "CY", "SA", "IQ", "NG", "PA", "CL", "AR", "MX", "LT", "LV",
+)
 
 _COUNTRY_NAME = {
     "TW": "Taiwan",
@@ -739,7 +752,7 @@ def _proxy_transport(proxy: dict[str, Any]) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 2. 直连来源抓取 (zmxoo / vpntaiwan / NiREvil / ermaozi / 4n0nymou3 / roosterkid / SoliSpirit)
+# 2. 直连来源抓取 (zmxoo / vpntaiwan / NiREvil / ermaozi / 4n0nymou3 / roosterkid / SoliSpirit / Au1rxx)
 # ---------------------------------------------------------------------------
 
 
@@ -886,6 +899,72 @@ def fetch_solispirit_links(cfg: Config, session: requests.Session) -> list[tuple
             out.extend(chunk)
     log.info("SoliSpirit (%d 国文件, 每国<=%d) 拉取到 %d 条原始分享链接", len(filenames), per_cc, len(out))
     return out
+
+
+def fetch_au1rxx_links(
+    cfg: Config,
+    session: requests.Session,
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """拉取 Au1rxx/free-vpn-subscriptions 三份订阅:
+
+    返回 (sampled_pairs, gap_pairs):
+      - sampled_pairs: all-verified + network/isp 合并 (走 DIRECT_SAMPLE_CAP 确定性抽样)
+      - gap_pairs: country-gap 缺口国 (含 TW/CZ/IL/NO 等, 全量检测不截断)
+    """
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; gate-checker/2.0)"}
+
+    def _get_links(url: str, timeout: float = 30.0) -> list[str]:
+        try:
+            resp = session.get(url, timeout=timeout, headers=headers)
+            if resp.status_code != 200:
+                return []
+            return _decode_maybe_base64_links(resp.content.decode("utf-8", errors="replace"))
+        except Exception:
+            return []
+
+    # 1. all-verified + network/isp (走 DIRECT_SAMPLE_CAP)
+    main_links: list[str] = []
+    for url in (DIRECT_AU1RXX_TOP_URL, DIRECT_AU1RXX_ALL_VERIFIED_URL, DIRECT_AU1RXX_NETWORK_ISP_URL):
+        main_links.extend(_get_links(url, timeout=35.0))
+
+    # 2. country-gap (从 manifest.json 读取实际存在的缺口国, 并发拉取全量)
+    want_gap = list(cfg.direct_au1rxx_gap_countries or AU1RXX_DEFAULT_GAP_COUNTRIES)
+    available_ccs: set[str] | None = None
+    try:
+        m_resp = session.get(DIRECT_AU1RXX_MANIFEST_URL, timeout=20.0, headers=headers)
+        if m_resp.status_code == 200:
+            manifest = m_resp.json()
+            cols = manifest.get("collections") if isinstance(manifest, dict) else None
+            if isinstance(cols, dict):
+                available_ccs = {
+                    str(k).split("/", 1)[1].upper()
+                    for k, v in cols.items()
+                    if isinstance(k, str) and k.startswith("country/") and int(v or 0) > 0
+                }
+    except Exception:
+        available_ccs = None
+
+    if available_ccs is not None:
+        gap_ccs = [cc for cc in want_gap if cc in available_ccs]
+    else:
+        gap_ccs = want_gap[:24]
+
+    gap_links: list[str] = []
+    if gap_ccs:
+        def _fetch_cc(cc: str) -> list[str]:
+            return _get_links(DIRECT_AU1RXX_COUNTRY_TEMPLATE.format(cc=cc), timeout=20.0)
+
+        with ThreadPoolExecutor(max_workers=min(8, max(1, len(gap_ccs)))) as ex:
+            for chunk in ex.map(_fetch_cc, gap_ccs):
+                gap_links.extend(chunk)
+
+    log.info(
+        "au1rxx 拉取到原始分享链接: all-verified+network-isp=%d | country-gap(%d国)=%d",
+        len(main_links),
+        len(gap_ccs),
+        len(gap_links),
+    )
+    return [("au1rxx", ln) for ln in main_links], [("au1rxx", ln) for ln in gap_links]
 
 
 def _parse_yaml_proxy_blocks(text: str) -> list[dict[str, Any]]:
@@ -1048,17 +1127,11 @@ def collect_direct_candidates(
     items: list[dict[str, Any]] = []
     skipped = Counter()
 
-    for src_name, enabled, fetcher in source_fetchers:
-        if not enabled:
-            continue
-        try:
-            raw_pairs = fetcher(cfg, session)
-        except Exception as exc:
-            log.info("直连源 %s 抓取异常 (已跳过): %s: %s", src_name, type(exc).__name__, exc)
-            continue
-
-        src_seen: set[tuple[str, str, int, str]] = set()
-        src_items: list[dict[str, Any]] = []
+    def _parse_pairs(
+        raw_pairs: list[tuple[str, str]],
+        seen_keys: set[tuple[str, str, int, str]],
+    ) -> list[dict[str, Any]]:
+        parsed: list[dict[str, Any]] = []
         for src, link in raw_pairs:
             scheme = link.split("://", 1)[0].strip().lower() if "://" in link else "other"
             proxy = link_to_clash(link)
@@ -1069,10 +1142,10 @@ def collect_direct_candidates(
                     skipped[scheme] += 1
                 continue
             dkey = direct_dedupe_key(proxy)
-            if dkey in src_seen:
+            if dkey in seen_keys:
                 continue
-            src_seen.add(dkey)
-            src_items.append(
+            seen_keys.add(dkey)
+            parsed.append(
                 {
                     "node_id": direct_node_id(proxy),
                     "direct_source": src,
@@ -1084,9 +1157,38 @@ def collect_direct_candidates(
                     "proxy": proxy,
                 }
             )
+        return parsed
 
+    for src_name, enabled, fetcher in source_fetchers:
+        if not enabled:
+            continue
+        try:
+            raw_pairs = fetcher(cfg, session)
+        except Exception as exc:
+            log.info("直连源 %s 抓取异常 (已跳过): %s: %s", src_name, type(exc).__name__, exc)
+            continue
+
+        src_items = _parse_pairs(raw_pairs, set())
         sampled = sample_direct_source_items(src_items, sample_cap)
         for item in sampled:
+            dkey = direct_dedupe_key(item["proxy"])
+            if dkey in global_seen:
+                continue
+            global_seen.add(dkey)
+            items.append(item)
+
+    # Au1rxx/free-vpn-subscriptions: country-gap 全量保留, all-verified + network-isp 合并去重后走 DIRECT_SAMPLE_CAP
+    if getattr(cfg, "enable_direct_au1rxx", False):
+        try:
+            au_main_pairs, au_gap_pairs = fetch_au1rxx_links(cfg, session)
+        except Exception as exc:
+            log.info("直连源 au1rxx 抓取异常 (已跳过): %s: %s", type(exc).__name__, exc)
+            au_main_pairs, au_gap_pairs = [], []
+        au_seen: set[tuple[str, str, int, str]] = set()
+        gap_items = _parse_pairs(au_gap_pairs, au_seen)
+        main_items = _parse_pairs(au_main_pairs, au_seen)
+        sampled_main = sample_direct_source_items(main_items, sample_cap)
+        for item in gap_items + sampled_main:
             dkey = direct_dedupe_key(item["proxy"])
             if dkey in global_seen:
                 continue

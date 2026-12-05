@@ -18,7 +18,7 @@ import edge
 import output
 import purity
 import sources
-from sources import asia_proxies, proxy_pool, vpntaiwan
+from sources import asia_proxies, proxy_pool, sstp_extra, vpntaiwan
 import state
 
 
@@ -1709,6 +1709,7 @@ def test_global_pool_config_defaults_proxyscrape_v4_and_deterministic_md5_sampli
     assert cfg.enable_trio666 is False
     assert cfg.enable_dpangestuw is False
     assert cfg.enable_gfpcom is False
+    assert cfg.enable_proxmint is True
     assert cfg.pool_countries == []  # '*' 全球
     assert cfg.pool_sample_cap == 700
     assert cfg.pool_max_fraud == 30
@@ -1725,7 +1726,11 @@ def test_global_pool_config_defaults_proxyscrape_v4_and_deterministic_md5_sampli
     assert cfg.enable_direct_4n0nymou3 is True
     assert cfg.enable_direct_roosterkid is True
     assert cfg.enable_direct_solispirit is False
+    assert cfg.enable_direct_au1rxx is True
     assert cfg.direct_sample_cap == 350
+    assert cfg.enable_sstp_extra is False
+    assert cfg.enable_sstp_kaklaber is True
+    assert cfg.enable_sstp_f0rc3run is False
 
     # ProxyScrape v4 JSON 解析: 只留 socks5/http/https, 过滤 socks4 & 私网 IP, 读取 ip_data.countryCode
     ps_payload = {
@@ -1961,4 +1966,230 @@ def test_direct_multisource_deterministic_sampling_and_fill_mode(monkeypatch, tm
     assert sec2["stats"]["published_fill"] == 2
     assert {n["exit_country"] for n in sec2["nodes"]} == {"DE", "AE"}
     assert all(n["is_fill"] is True and n["is_pure"] is False for n in sec2["nodes"])
+
+
+def test_proxmint_full_fetch_without_sampling_and_au1rxx_country_gap_full(monkeypatch):
+    # 1. proxmint: 全量测 (不受 POOL_SAMPLE_CAP 抽样上限截断), 同时支持 bare ip:port 与 proto://ip:port
+    cfg_pm = config.load_config(
+        env={
+            "CHECK_WORKER": "https://w.example/check?sstp=vpn:vpn@",
+            "ENABLE_RESI_POOL": "1",
+            "ENABLE_PROXIFLY": "0",
+            "ENABLE_MONOSANS": "0",
+            "ENABLE_PROXYSCRAPE": "0",
+            "ENABLE_PROXMINT": "1",
+            "POOL_SAMPLE_CAP": "50",
+        }
+    )
+    fake_pm_files = {
+        proxy_pool.PROXMINT_URLS[0][1]: [f"180.34.1.{i}:1080" for i in range(1, 41)],
+        proxy_pool.PROXMINT_URLS[1][1]: [f"http://180.34.2.{i}:8080" for i in range(1, 31)],
+        proxy_pool.PROXMINT_URLS[2][1]: [f"180.34.3.{i}:8443" for i in range(1, 16)],
+    }
+    monkeypatch.setattr(proxy_pool, "_stream_lines", lambda url, session, timeout: fake_pm_files.get(url))
+    pm_items = proxy_pool.fetch_all_sources(cfg_pm, checker.make_session(2))
+    # 40 + 30 + 15 = 85 > POOL_SAMPLE_CAP(50), 必须全量保留不被抽样截断!
+    assert len(pm_items) == 85
+    assert sum(1 for x in pm_items if x["protocol"] == "socks5") == 40
+    assert sum(1 for x in pm_items if x["protocol"] == "http") == 30
+    assert sum(1 for x in pm_items if x["protocol"] == "https") == 15
+    assert all(x["pool_source"] == "proxmint" for x in pm_items)
+
+    # 2. Au1rxx: country-gap 全量保留, all-verified + network-isp 合并去重后走 DIRECT_SAMPLE_CAP
+    cfg_au = config.load_config(
+        env={
+            "CHECK_WORKER": "https://w.example/check?sstp=vpn:vpn@",
+            "ENABLE_DIRECT_NODES": "1",
+            "ENABLE_DIRECT_ZMXOO": "0",
+            "ENABLE_DIRECT_VPNTAIWAN": "0",
+            "ENABLE_DIRECT_NIREVIL": "0",
+            "ENABLE_DIRECT_ERMAOZI": "0",
+            "ENABLE_DIRECT_4N0NYMOU3": "0",
+            "ENABLE_DIRECT_ROOSTERKID": "0",
+            "ENABLE_DIRECT_SOLISPIRIT": "0",
+            "ENABLE_DIRECT_AU1RXX": "1",
+            "DIRECT_SAMPLE_CAP": "20",
+        }
+    )
+    # 25 条 country-gap + 60 条 all-verified/network-isp (其中 5 条与 country-gap 重复)
+    gap_pairs = [
+        ("au1rxx", f"anytls://gap{i}@45.10.1.{i}:443/?sni=g{i}.example.com#gap{i}")
+        for i in range(1, 26)
+    ]
+    main_pairs = list(gap_pairs[:5]) + [
+        ("au1rxx", f"anytls://main{i}@45.20.1.{i}:443/?sni=m{i}.example.com#main{i}")
+        for i in range(1, 56)
+    ]
+    monkeypatch.setattr(direct, "fetch_au1rxx_links", lambda c, s: (main_pairs, gap_pairs))
+    cands, _ = direct.collect_direct_candidates(cfg_au, checker.make_session(2))
+    # 25 条 country-gap 全量 + 20 条 sampled main = 45 条
+    assert len(cands) == 45
+    hosts = {c["host"] for c in cands}
+    assert all(f"45.10.1.{i}" in hosts for i in range(1, 26))
+
+
+def test_sstp_extra_parse_doh_dedupe_purity_ranking_and_off_invariance(monkeypatch, caplog, tmp_path):
+    # 1. `国家 | host:port` 与 `国家\thost:port` 解析 (含域名、含重复端口、跳过非法与私网)
+    raw_lines = [
+        "# comment",
+        "Japan | 180.34.95.10:443",
+        "Japan | 180.34.95.10:995",         # 同 IP 不同端口保留
+        "Japan | 180.34.95.10:443",         # 完全重复 (host, port) 去重
+        "Bulgaria | vpn935230707.opengw.net:1817",
+        "Bulgaria\tvpn935230707.opengw.net:443",
+        "Broken | no-port-here",
+        "Local | 192.168.1.1:443",          # 私网 IP 丢弃
+        "BadPort | 180.34.95.11:99999",
+    ]
+    parsed = sstp_extra.parse_sstp_list_lines(raw_lines, source_name="f0rc3run")
+    assert [(x["raw_host"], x["port"], x["is_ipv4"], x["label_country"]) for x in parsed] == [
+        ("180.34.95.10", 443, True, "Japan"),
+        ("180.34.95.10", 995, True, "Japan"),
+        ("vpn935230707.opengw.net", 1817, False, "Bulgaria"),
+        ("vpn935230707.opengw.net", 443, False, "Bulgaria"),
+    ]
+
+    # 2. DoH 解析: 成功转 IPv4 并生成 sstp:// 链接; DoH 解析失败时丢弃该行 (绝不走本机 DNS)
+    doh_cands = [
+        {"raw_host": "ok.opengw.net", "host": "ok.opengw.net", "port": 443, "ip": "", "is_ipv4": False, "label_country": "JP", "sstp_source": "f0rc3run"},
+        {"raw_host": "ok.opengw.net", "host": "ok.opengw.net", "port": 1817, "ip": "", "is_ipv4": False, "label_country": "JP", "sstp_source": "f0rc3run"},
+        {"raw_host": "dead.opengw.net", "host": "dead.opengw.net", "port": 443, "ip": "", "is_ipv4": False, "label_country": "KR", "sstp_source": "f0rc3run"},
+    ]
+
+    def _fake_resolve(hosts, session, cache, timeout=5.0):
+        cache["ok.opengw.net"] = ["180.34.95.20"]
+        cache["dead.opengw.net"] = []  # DoH 失败!
+
+    monkeypatch.setattr(vpntaiwan, "_resolve_hosts_parallel", _fake_resolve)
+    resolved, doh_failed = sstp_extra.resolve_candidates_doh(doh_cands, checker.make_session(2))
+    assert doh_failed == 1
+    assert [(r["ip"], r["port"], r["link"]) for r in resolved] == [
+        ("180.34.95.20", 443, "sstp://vpn:vpn@180.34.95.20:443"),
+        ("180.34.95.20", 1817, "sstp://vpn:vpn@180.34.95.20:1817"),
+    ]
+
+    # 3. 开关默认关 (ENABLE_SSTP_EXTRA=0) 时不发网络请求、输出逐字节一致
+    cfg_off = config.load_config(
+        env={
+            "CHECK_WORKER": "https://w.example/check?sstp=vpn:vpn@",
+            "PUBLIC_DIR": str(tmp_path / "sstp_off"),
+        }
+    )
+    assert cfg_off.enable_sstp_extra is False
+    monkeypatch.setattr(
+        sstp_extra,
+        "_fetch_source_lines",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("ENABLE_SSTP_EXTRA=0 不允许拉取网络!")),
+    )
+    off_nodes, off_stats = sstp_extra.collect_and_verify(cfg_off, checker.make_session(2))
+    assert off_nodes == [] and off_stats == {}
+
+    # 4. 端到端: 单源失败 (f0rc3run 404) 不影响 kaklaber; 与 VPN Gate 按 IP 去重;
+    #    同 IP 多端口只留探测通过的第一个; 按 POOL_MAX_FRAUD=30 过滤高欺诈与机房;
+    #    每国上限 RESI_POOL_MAX_PER_COUNTRY=1; 排在代理池前面!
+    cfg_on = config.load_config(
+        env={
+            "CHECK_WORKER": "https://w.example/check?sstp=vpn:vpn@",
+            "ENABLE_SSTP_EXTRA": "1",
+            "ENABLE_SSTP_KAKLABER": "1",
+            "ENABLE_SSTP_F0RC3RUN": "1",
+            "POOL_MAX_FRAUD": "30",
+            "RESI_POOL_MAX_PER_COUNTRY": "1",
+        }
+    )
+    kaklaber_lines = [
+        "Japan | 180.34.95.1:443",    # 与 VPN Gate 已通过 IP 重叠 -> 去重跳过!
+        "Japan | 180.34.95.2:1817",   # 探测失败
+        "Japan | 180.34.95.2:443",    # 同 IP 第一个探测通过 -> 纯净住宅 JP #1
+        "Japan | 180.34.95.2:995",    # 同 IP 第二个端口 -> 必须被 IP 去重丢弃!
+        "Japan | 180.34.95.3:443",    # 纯净住宅 JP #2 -> 受 RESI_POOL_MAX_PER_COUNTRY=1 截断
+        "Korea | 112.150.10.1:443",   # 欺诈分 F38 > POOL_MAX_FRAUD(30) -> 丢弃!
+        "Korea | 112.150.10.2:443",   # 机房 AS15169 -> 丢弃!
+        "France | 88.160.10.1:443",   # 纯净住宅 FR -> 纳入!
+    ]
+
+    def _fake_fetch(url, session, timeout):
+        if "Kaklaber" in url:
+            return kaklaber_lines
+        return None  # 模拟 F0rc3Run 404/超时
+
+    monkeypatch.setattr(sstp_extra, "_fetch_source_lines", _fake_fetch)
+
+    def _fake_probe(host, port, timeout):
+        if (host, int(port)) == ("180.34.95.2", 1817):
+            raise OSError("refused")
+        return 45.0, b"HTTP/1.1 200 OK\r\n"
+
+    monkeypatch.setattr(checker, "probe_sstp", _fake_probe)
+
+    node_meta = {
+        "180.34.95.2": ("JP", 4713, "OCN", "residential", 8, 10),
+        "180.34.95.3": ("JP", 4713, "OCN", "residential", 15, 9),
+        "112.150.10.1": ("KR", 4766, "KT Corporation", "residential", 38, 7),
+        "112.150.10.2": ("KR", 15169, "Google LLC", "datacenter", 5, 6),
+        "88.160.10.1": ("FR", 12322, "Free SAS", "residential", 10, 9),
+    }
+
+    def _fake_check_all(nodes, session, cfg):
+        out = []
+        for n in nodes:
+            cc, asn, org, _, _, _ = node_meta[n["ip"]]
+            rec = dict(n)
+            rec.update({
+                "success": True, "status": "success", "latency_ms": 2400, "worker_latency_ms": 2400, "jitter_ms": 80,
+                "country_code": cc, "country": cc,
+                "exit": {"ip": n["ip"], "country_code": cc, "country": cc, "asn": asn, "org": org, "is_datacenter": asn == 15169},
+            })
+            out.append(rec)
+        return out
+
+    def _fake_annotate(items, hist, cfg):
+        for it in items:
+            cc, asn, org, kind, fraud, q = node_meta[it["ip"]]
+            it["residential"] = kind
+            it["purity"] = {
+                "schema": 2, "fraud": fraud, "purity": 100 - fraud, "asn": asn, "org": org,
+                "sources": {"ip_api": {"asn": asn, "country_code": cc, "org": org, "hosting": kind == "datacenter"}},
+            }
+            it["quality"] = q
+            it["quality_100"] = q * 10
+        return len(items)
+
+    monkeypatch.setattr(checker, "check_all", _fake_check_all)
+    monkeypatch.setattr(purity, "annotate", _fake_annotate)
+
+    with caplog.at_level(logging.INFO):
+        extra_nodes, extra_stats = sstp_extra.collect_and_verify(
+            cfg_on,
+            checker.make_session(2),
+            vpngate_passing_ips={"180.34.95.1"},
+            vpngate_known_ips={"180.34.95.1"},
+        )
+
+    assert len(extra_nodes) == 2  # JP(1, capped from 2) + FR(1); KR 高欺诈与机房均被过滤!
+    assert {(n["ip"], n["port"], n["country_code"]) for n in extra_nodes} == {
+        ("180.34.95.2", 443, "JP"),
+        ("88.160.10.1", 443, "FR"),
+    }
+    assert all(n["public_subscription"] is False and n["is_pure"] is True for n in extra_nodes)
+    assert extra_stats["by_source"]["kaklaber"]["vpngate_overlap"] == 1
+    assert extra_stats["by_source"]["kaklaber"]["pure"] == 3
+    assert extra_stats["by_source"]["kaklaber"]["published"] == 2
+    assert any("[SSTP源:kaklaber]" in rec.message and "与VPN Gate重叠=1" in rec.message for rec in caplog.records)
+
+    # 校验排序优先级: 纯净 SSTP (sstp_extra) 严格排在代理池 (resi_pool) 前面!
+    pool_node = {
+        "host": "180.34.95.99", "port": 1080, "link": "socks5://180.34.95.99:1080",
+        "country_code": "JP", "country": "日本", "residential": "residential",
+        "is_pure": True, "uptime_ratio": 1.0, "alive_hours": 50.0,
+        "purity": {"fraud": 1, "purity": 99}, "quality": 10, "worker_latency_ms": 1000,
+        "source_type": "resi_pool", "public_subscription": True,
+    }
+    jp_extra = next(n for n in extra_nodes if n["country_code"] == "JP")
+    entries = output.format_node_entries([pool_node, jp_extra], ["172.64.229.7:443"])
+    assert entries[0]["landing_url"] == "sstp://vpn:vpn@180.34.95.2:443"
+    assert entries[0]["label"] == "日本-住宅-01-F8-Q10"
+    assert entries[1]["landing_url"] == "socks5://180.34.95.99:1080"
+    assert entries[1]["label"] == "日本-住宅-02-F1-Q10"
+
 

@@ -141,6 +141,7 @@ class Config:
     enable_trio666: bool = False
     enable_dpangestuw: bool = False
     enable_gfpcom: bool = False
+    enable_proxmint: bool = True
     # POOL_COUNTRIES: 空列表表示 '*' (全球); 显式配置国家码列表时仅限目标国家
     pool_countries: list[str] = field(default_factory=list)
     resi_pool_countries: list[str] = field(default_factory=list)
@@ -173,6 +174,8 @@ class Config:
     enable_direct_4n0nymou3: bool = True
     enable_direct_roosterkid: bool = True
     enable_direct_solispirit: bool = False
+    enable_direct_au1rxx: bool = True
+    direct_au1rxx_gap_countries: list[str] = field(default_factory=list)
     direct_sample_cap: int = 350
     direct_solispirit_per_country: int = 12
     direct_residential_only: bool = True
@@ -185,6 +188,15 @@ class Config:
     direct_min_confirm_gap_sec: int = 600
     direct_sub_b64: bool = True
     previous_direct_url: str = ""
+
+    # 可选: 额外 SSTP 来源 (sources/sstp_extra.py, 默认关闭 ENABLE_SSTP_EXTRA=0)
+    enable_sstp_extra: bool = False
+    enable_sstp_kaklaber: bool = True
+    enable_sstp_f0rc3run: bool = False
+    sstp_extra_source_timeout: float = 30.0
+    sstp_extra_probe_timeout: float = 4.0
+    sstp_extra_probe_concurrency: int = 80
+    sstp_extra_max_check_per_country: int = 12
 
     secret_key: str = field(default="", repr=False)
     site_url: str = DEFAULT_SITE_URL
@@ -373,6 +385,9 @@ def load_config(env: Mapping[str, str] | None = None, repo_dir: str | None = Non
         if cleaned.isdigit() and int(cleaned) > 0:
             extra_bad_asns_set.add(int(cleaned))
 
+    au1rxx_gap_raw = _env_value(env, "DIRECT_AU1RXX_GAP_COUNTRIES")
+    direct_au1rxx_gap_countries = [c.upper() for c in split_list(au1rxx_gap_raw)] if au1rxx_gap_raw else []
+
     return Config(
         repo_dir=repo_dir,
         public_dir=_env_value(env, "PUBLIC_DIR") or os.path.join(repo_dir, "public"),
@@ -481,6 +496,7 @@ def load_config(env: Mapping[str, str] | None = None, repo_dir: str | None = Non
         enable_trio666=_parse_bool(_env_value(env, "ENABLE_TRIO666", "0"), False),
         enable_dpangestuw=_parse_bool(_env_value(env, "ENABLE_DPANGESTUW", "0"), False),
         enable_gfpcom=_parse_bool(_env_value(env, "ENABLE_GFPCOM", "0"), False),
+        enable_proxmint=_parse_bool(_env_value(env, "ENABLE_PROXMINT", "1"), True),
         pool_countries=pool_countries,
         resi_pool_countries=pool_countries,
         pool_sample_cap=max(50, int(_env_value(env, "POOL_SAMPLE_CAP", "700"))),
@@ -509,6 +525,8 @@ def load_config(env: Mapping[str, str] | None = None, repo_dir: str | None = Non
         enable_direct_4n0nymou3=_parse_bool(_env_value(env, "ENABLE_DIRECT_4N0NYMOU3", "1"), True),
         enable_direct_roosterkid=_parse_bool(_env_value(env, "ENABLE_DIRECT_ROOSTERKID", "1"), True),
         enable_direct_solispirit=_parse_bool(_env_value(env, "ENABLE_DIRECT_SOLISPIRIT", "0"), False),
+        enable_direct_au1rxx=_parse_bool(_env_value(env, "ENABLE_DIRECT_AU1RXX", "1"), True),
+        direct_au1rxx_gap_countries=direct_au1rxx_gap_countries,
         direct_sample_cap=max(20, int(_env_value(env, "DIRECT_SAMPLE_CAP", "350"))),
         direct_solispirit_per_country=max(1, min(50, int(_env_value(env, "DIRECT_SOLISPIRIT_PER_COUNTRY", "12")))),
         direct_residential_only=direct_residential_only,
@@ -521,6 +539,13 @@ def load_config(env: Mapping[str, str] | None = None, repo_dir: str | None = Non
         direct_min_confirm_gap_sec=max(0, int(_env_value(env, "DIRECT_MIN_CONFIRM_GAP_SEC", "600"))),
         direct_sub_b64=_parse_bool(_env_value(env, "DIRECT_SUB_B64", "1"), True),
         previous_direct_url=previous_direct_url,
+        enable_sstp_extra=_parse_bool(_env_value(env, "ENABLE_SSTP_EXTRA", "0"), False),
+        enable_sstp_kaklaber=_parse_bool(_env_value(env, "ENABLE_SSTP_KAKLABER", "1"), True),
+        enable_sstp_f0rc3run=_parse_bool(_env_value(env, "ENABLE_SSTP_F0RC3RUN", "0"), False),
+        sstp_extra_source_timeout=max(5.0, float(_env_value(env, "SSTP_EXTRA_SOURCE_TIMEOUT", "30"))),
+        sstp_extra_probe_timeout=max(1.0, float(_env_value(env, "SSTP_EXTRA_PROBE_TIMEOUT", "4"))),
+        sstp_extra_probe_concurrency=max(1, min(200, int(_env_value(env, "SSTP_EXTRA_PROBE_CONCURRENCY", "80")))),
+        sstp_extra_max_check_per_country=max(0, int(_env_value(env, "SSTP_EXTRA_MAX_CHECK_PER_COUNTRY", "12"))),
         secret_key=secret_key,
         site_url=site_url,
         nodes_url=nodes_url,

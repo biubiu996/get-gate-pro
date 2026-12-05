@@ -366,6 +366,7 @@ def build_outputs(
     vpntaiwan_state: dict[str, Any] | None = None,
     asia_proxies_state: dict[str, Any] | None = None,
     resi_pool_state: dict[str, Any] | None = None,
+    sstp_extra_stats: dict[str, Any] | None = None,
     direct: dict[str, Any] | None = None,
     direct_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -461,6 +462,8 @@ def build_outputs(
         payload["asia_proxies_state"] = asia_proxies_state
     if resi_pool_state:
         payload["resi_pool_state"] = resi_pool_state
+    if sstp_extra_stats:
+        payload["sstp_extra"] = sstp_extra_stats
     if direct:
         payload["direct"] = direct
     if direct_state:

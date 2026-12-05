@@ -10,6 +10,7 @@
      - trio666/proxy-checker (`ENABLE_TRIO666=0`, 默认关)
      - dpangestuw/Free-Proxy (`ENABLE_DPANGESTUW=0`, 默认关)
      - gfpcom/free-proxy-list http (`ENABLE_GFPCOM=0`, 默认关)
+     - proxmint/free-proxy-list (`ENABLE_PROXMINT=1`, 默认开, 全量测不抽样)
   4. 目标国家 `POOL_COUNTRIES` 默认 `*` (全球); 每源抽样上限 `POOL_SAMPLE_CAP=700` 按 md5(协议://ip:port) 确定性排序
   5. 验证流程严格按序:
      (1) asyncio TCP 预筛 (4s, 并发 500)
@@ -73,6 +74,11 @@ DPANGESTUW_URLS: tuple[tuple[str, str], ...] = (
     ("http", "https://raw.githubusercontent.com/dpangestuw/Free-Proxy/main/http_proxies.txt"),
 )
 GFPCOM_HTTP_URL = "https://raw.githubusercontent.com/wiki/gfpcom/free-proxy-list/lists/http.txt"
+PROXMINT_URLS: tuple[tuple[str, str], ...] = (
+    ("socks5", "https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/socks5.txt"),
+    ("http", "https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/http.txt"),
+    ("https", "https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/https.txt"),
+)
 IPDENY_ZONE_TEMPLATE = "https://www.ipdeny.com/ipblocks/data/aggregated/{cc}-aggregated.zone"
 
 _PROXY_LINE_RE = re.compile(
@@ -516,7 +522,9 @@ def fetch_all_sources(
     timeout = cfg.resi_pool_source_timeout
     sample_cap = cfg.pool_sample_cap
 
-    need_cidr = bool(allowed_set) and (cfg.enable_trio666 or cfg.enable_dpangestuw or cfg.enable_gfpcom)
+    need_cidr = bool(allowed_set) and (
+        cfg.enable_proxmint or cfg.enable_trio666 or cfg.enable_dpangestuw or cfg.enable_gfpcom
+    )
     if need_cidr and cidr_index is None:
         cidr_index = load_ipdeny_index(
             target_countries,
@@ -638,8 +646,33 @@ def fetch_all_sources(
             )
             raw_items.extend(sample_deterministic_md5(gfp_items, sample_cap))
 
+    # 7. proxmint/free-proxy-list (默认开 ENABLE_PROXMINT=1, 约 590 条全量测, 不抽样)
+    if cfg.enable_proxmint:
+        pm_items: list[dict[str, Any]] = []
+        for default_proto, url in PROXMINT_URLS:
+            lines = _stream_lines(url, session, timeout)
+            if lines:
+                pm_items.extend(
+                    parse_proxy_txt_lines(
+                        lines,
+                        source_name="proxmint",
+                        default_scheme=default_proto,
+                        cidr_index=cidr_index if allowed_set else None,
+                        allowed_countries=allowed_set or None,
+                    )
+                )
+        raw_items.extend(pm_items)
+
     # 按 (协议, ip, port) 去重, 优先保留标签准确率更高的源记录
-    source_rank = {"monosans": 0, "proxyscrape": 1, "proxifly": 2, "dpangestuw": 3, "trio666": 4, "gfpcom": 5}
+    source_rank = {
+        "monosans": 0,
+        "proxyscrape": 1,
+        "proxifly": 2,
+        "proxmint": 3,
+        "dpangestuw": 4,
+        "trio666": 5,
+        "gfpcom": 6,
+    }
     raw_items.sort(key=lambda x: (source_rank.get(str(x.get("pool_source") or ""), 9), sample_md5_key(x)))
     deduped: dict[tuple[str, str, int], dict[str, Any]] = {}
     for item in raw_items:

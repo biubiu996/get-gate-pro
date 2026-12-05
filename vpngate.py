@@ -28,6 +28,7 @@ import state
 from config import mask_secret
 from sources import asia_proxies as asia_proxies_source
 from sources import proxy_pool as proxy_pool_source
+from sources import sstp_extra as sstp_extra_source
 from sources import vpntaiwan as vpntaiwan_source
 
 
@@ -117,6 +118,45 @@ def main() -> None:
     checker.filter_usable_results(results, node_stats, cfg)
     purity.annotate(results, history, cfg)
 
+    sstp_extra_stats: dict[str, object] | None = None
+    if cfg.enable_sstp_extra:
+        try:
+            vpngate_known_ips: set[str] = set()
+            vpngate_passing_ips: set[str] = set()
+            for node_item in list(sstp_nodes) + list(history) + list(results):
+                ip_v = str(node_item.get("ip") or "").strip()
+                if ip_v:
+                    vpngate_known_ips.add(ip_v)
+                ex_obj = node_item.get("exit") if isinstance(node_item.get("exit"), dict) else {}
+                ex_ip = str(ex_obj.get("ip") or "").strip()
+                if ex_ip:
+                    vpngate_known_ips.add(ex_ip)
+            for node_item in results:
+                if not node_item.get("success"):
+                    continue
+                ip_v = str(node_item.get("ip") or "").strip()
+                if ip_v:
+                    vpngate_passing_ips.add(ip_v)
+                ex_obj = node_item.get("exit") if isinstance(node_item.get("exit"), dict) else {}
+                ex_ip = str(ex_obj.get("ip") or "").strip()
+                if ex_ip:
+                    vpngate_passing_ips.add(ex_ip)
+
+            extra_sstp_nodes, sstp_extra_stats = sstp_extra_source.collect_and_verify(
+                cfg,
+                session,
+                vpngate_passing_ips=vpngate_passing_ips,
+                vpngate_known_ips=vpngate_known_ips,
+                purity_history=list(results) + list(history),
+            )
+            if extra_sstp_nodes:
+                state.update_stats(node_stats, extra_sstp_nodes, cfg)
+                results.extend(extra_sstp_nodes)
+        except Exception as exc:  # noqa: BLE001
+            logsetup.get("SSTP EXTRA").warning(
+                "额外 SSTP 来源异常 (已跳过, 不影响主流水线): %s: %s", type(exc).__name__, exc
+            )
+
     vpntaiwan_state: dict[str, object] | None = None
     if cfg.enable_vpntaiwan:
         try:
@@ -190,6 +230,7 @@ def main() -> None:
         vpntaiwan_state=vpntaiwan_state,
         asia_proxies_state=asia_proxies_state,
         resi_pool_state=resi_pool_state,
+        sstp_extra_stats=sstp_extra_stats,
     )
     if data["stats"]["success"] == 0:
         raise FatalError("精选过滤后剩余 0 个节点 (请检查 RESIDENTIAL_ONLY 或质量门槛) — 不生成空结果, 保留上次产物")
