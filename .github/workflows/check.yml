@@ -1,9 +1,7 @@
 name: VPN Gate Node Check
 
 on:
-  schedule:
-    # 临时错峰每 10 分钟验证测试 (验证完后改回 17,47 * * * * 每 30 分钟)
-    - cron: "3,13,23,33,43,53 * * * *"
+  # 由外部定时任务按固定间隔通过 workflow_dispatch 准点触发 (彻底规避 GitHub 免费 schedule 队列拥堵丢单)
   workflow_dispatch:
 
 permissions:
