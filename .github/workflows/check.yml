@@ -2,7 +2,8 @@ name: VPN Gate Node Check
 
 on:
   schedule:
-    - cron: "0 * * * *"
+    # 错峰每 30 分钟运行 (避开全球 :00/:15/:30/:45 整点拥堵丢单, 同时缩短免费住宅池二次确认窗口)
+    - cron: "17,47 * * * *"
   workflow_dispatch:
 
 permissions:
