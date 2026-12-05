@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import checker
 import config
+import direct
 import edge
 import logsetup
 import output
@@ -202,7 +203,30 @@ def main() -> None:
         data["stats"]["speed_avg_mbps"],
     )
 
-    written_paths = output.write_outputs(cfg, data, edge_hosts)
+    direct_text: str | None = None
+    if cfg.enable_direct_nodes:
+        try:
+            prev_direct_text = state.fetch_previous_text(cfg.previous_direct_url, cfg.http_timeout)
+            existing_counts = output.count_nodes_by_country_kind(data.get("available") or [])
+            direct_text, direct_section, direct_state = direct.collect_and_verify(
+                cfg,
+                session,
+                previous.direct_state,
+                prev_direct_text,
+                existing_counts,
+            )
+            if direct_section is not None:
+                data["direct"] = direct_section
+            if direct_state:
+                data["direct_state"] = direct_state
+        except Exception as exc:  # noqa: BLE001
+            logsetup.get("DIRECT").warning(
+                "直连协议节点采集异常 (已跳过, 不影响主流水线): %s: %s",
+                type(exc).__name__,
+                exc,
+            )
+
+    written_paths = output.write_outputs(cfg, data, edge_hosts, direct_text=direct_text)
     for path in written_paths:
         relative = mask_secret(os.path.relpath(path, cfg.repo_dir), cfg.secret_key)
         logsetup.get("WEBSITE").info("生成 %s", relative)
@@ -217,6 +241,11 @@ def main() -> None:
         cfg.lite_total_nodes,
         mask_secret(cfg.nodes_url.replace("nodes.txt", "nodes-lite.txt"), cfg.secret_key),
     )
+    if direct_text and direct_text.strip():
+        logsetup.get("USAGE").info(
+            "直连协议节点独立订阅 (不走 CF/Worker): %s",
+            mask_secret(cfg.nodes_url.replace("nodes.txt", "nodes-direct.txt"), cfg.secret_key),
+        )
     session.close()
 
 

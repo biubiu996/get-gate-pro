@@ -156,6 +156,19 @@ class Config:
     site_check_timeout: float = 20.0
     ipdeny_cache_dir: str = ""
 
+    # 可选: 直连协议节点 (direct.py, 默认关闭 ENABLE_DIRECT_NODES=0, 独立输出 nodes-direct.txt)
+    enable_direct_nodes: bool = False
+    enable_direct_zmxoo: bool = True
+    enable_direct_vpntaiwan: bool = False
+    direct_residential_only: bool = True
+    mihomo_version: str = "v1.19.34"
+    mihomo_bin: str = ""
+    direct_concurrency: int = 40
+    direct_timeout: float = 25.0
+    direct_zmxoo_url: str = "https://tian.zmxoo.xyz/linkapi"
+    direct_min_confirm_gap_sec: int = 0
+    previous_direct_url: str = ""
+
     secret_key: str = field(default="", repr=False)
     site_url: str = DEFAULT_SITE_URL
     nodes_url: str = ""
@@ -287,6 +300,9 @@ def load_config(env: Mapping[str, str] | None = None, repo_dir: str | None = Non
     )
     previous_data_url = _env_value(env, "PREVIOUS_DATA_URL") or (
         f"{site_url}/{(secret_key + '/') if secret_key else ''}data.json"
+    )
+    previous_direct_url = _env_value(env, "PREVIOUS_DIRECT_URL") or (
+        f"{site_url}/{(secret_key + '/') if secret_key else ''}nodes-direct.txt"
     )
 
     prefer_raw = _env_value(env, "PREFER_COUNTRIES")
@@ -439,6 +455,17 @@ def load_config(env: Mapping[str, str] | None = None, repo_dir: str | None = Non
         site_check=_parse_bool(_env_value(env, "SITE_CHECK", "0"), False),
         site_check_timeout=max(5.0, float(_env_value(env, "SITE_CHECK_TIMEOUT", "20"))),
         ipdeny_cache_dir=_env_value(env, "IPDENY_CACHE_DIR"),
+        enable_direct_nodes=_parse_bool(_env_value(env, "ENABLE_DIRECT_NODES", "0"), False),
+        enable_direct_zmxoo=_parse_bool(_env_value(env, "ENABLE_DIRECT_ZMXOO", "1"), True),
+        enable_direct_vpntaiwan=_parse_bool(_env_value(env, "ENABLE_DIRECT_VPNTAIWAN", "0"), False),
+        direct_residential_only=_parse_bool(_env_value(env, "DIRECT_RESIDENTIAL_ONLY", "1"), True),
+        mihomo_version=_env_value(env, "MIHOMO_VERSION", "v1.19.34") or "v1.19.34",
+        mihomo_bin=_env_value(env, "MIHOMO_BIN"),
+        direct_concurrency=max(1, min(80, int(_env_value(env, "DIRECT_CONCURRENCY", "40")))),
+        direct_timeout=max(5.0, float(_env_value(env, "DIRECT_TIMEOUT", "25"))),
+        direct_zmxoo_url=_env_value(env, "DIRECT_ZMXOO_URL", "https://tian.zmxoo.xyz/linkapi"),
+        direct_min_confirm_gap_sec=max(0, int(_env_value(env, "DIRECT_MIN_CONFIRM_GAP_SEC", "0"))),
+        previous_direct_url=previous_direct_url,
         secret_key=secret_key,
         site_url=site_url,
         nodes_url=nodes_url,

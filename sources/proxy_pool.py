@@ -523,9 +523,12 @@ async def _tcp_check_one(ip: str, port: int, timeout: float, sem: asyncio.Semaph
             if writer is not None:
                 try:
                     writer.close()
-                    await writer.wait_closed()
+                    await asyncio.wait_for(writer.wait_closed(), timeout=0.3)
                 except Exception:
-                    pass
+                    try:
+                        writer.transport.abort()
+                    except Exception:
+                        pass
 
 
 async def tcp_prefilter_async(
@@ -679,7 +682,12 @@ async def https_get_via_proxy(
 
         # 对目标 HTTPS 站点执行严格 TLS 握手与证书校验 (禁止 MITM!)
         await asyncio.wait_for(
-            writer.start_tls(ctx, server_hostname=target_host),
+            writer.start_tls(
+                ctx,
+                server_hostname=target_host,
+                ssl_handshake_timeout=min(15.0, _left()),
+                ssl_shutdown_timeout=0.5,
+            ),
             timeout=_left(),
         )
 
@@ -731,9 +739,12 @@ async def https_get_via_proxy(
         if writer is not None:
             try:
                 writer.close()
-                await writer.wait_closed()
+                await asyncio.wait_for(writer.wait_closed(), timeout=0.3)
             except Exception:
-                pass
+                try:
+                    writer.transport.abort()
+                except Exception:
+                    pass
 
 
 def parse_cf_trace(body: str) -> tuple[str | None, str | None]:

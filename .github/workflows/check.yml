@@ -17,7 +17,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -34,6 +34,7 @@ jobs:
         run: uv run python vpngate.py
         env:
           CHECK_WORKER: ${{ secrets.DOMAIN }}
+          CHECK_WORKER_BASE: ${{ secrets.CHECK_WORKER_BASE }}
           UPSTREAM_DATA_URL: ${{ secrets.UPSTREAM_DATA_URL }}
           SECRET_KEY: ${{ secrets.SECRET_KEY }}
           EDT_DOMAIN: ${{ secrets.EDT_DOMAIN }}
@@ -61,6 +62,22 @@ jobs:
           ENABLE_ASIA_PROXIES: ${{ vars.ENABLE_ASIA_PROXIES }}
           ASIA_PROXIES_COUNTRIES: ${{ vars.ASIA_PROXIES_COUNTRIES }}
           ASIA_PROXIES_MAX_PER_COUNTRY: ${{ vars.ASIA_PROXIES_MAX_PER_COUNTRY }}
+          ENABLE_RESI_POOL: ${{ vars.ENABLE_RESI_POOL }}
+          ENABLE_PROXIFLY: ${{ vars.ENABLE_PROXIFLY }}
+          ENABLE_MONOSANS: ${{ vars.ENABLE_MONOSANS }}
+          ENABLE_TRIO666: ${{ vars.ENABLE_TRIO666 }}
+          ENABLE_DPANGESTUW: ${{ vars.ENABLE_DPANGESTUW }}
+          ENABLE_GFPCOM: ${{ vars.ENABLE_GFPCOM }}
+          RESI_POOL_COUNTRIES: ${{ vars.RESI_POOL_COUNTRIES }}
+          POOL_SAMPLE_CAP: ${{ vars.POOL_SAMPLE_CAP }}
+          RESI_POOL_MAX_PER_COUNTRY: ${{ vars.RESI_POOL_MAX_PER_COUNTRY }}
+          RESI_POOL_MAX_TOTAL: ${{ vars.RESI_POOL_MAX_TOTAL }}
+          SITE_CHECK: ${{ vars.SITE_CHECK }}
+          ENABLE_DIRECT_NODES: ${{ vars.ENABLE_DIRECT_NODES }}
+          ENABLE_DIRECT_ZMXOO: ${{ vars.ENABLE_DIRECT_ZMXOO }}
+          ENABLE_DIRECT_VPNTAIWAN: ${{ vars.ENABLE_DIRECT_VPNTAIWAN }}
+          DIRECT_RESIDENTIAL_ONLY: ${{ vars.DIRECT_RESIDENTIAL_ONLY }}
+          MIHOMO_VERSION: ${{ vars.MIHOMO_VERSION }}
 
       - name: Configure Pages
         uses: actions/configure-pages@v6

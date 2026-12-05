@@ -51,9 +51,10 @@
   <h1>VPN Gate · SSTP 精品节点池 (v2)</h1>
   <div class="sub">多样本全链 Worker 实测 + 带宽/负载/抖动硬门槛 + 真 Cloudflare 入口测活 + 总量瘦身，告别 Clash 导入卡顿与假活节点</div>
 
-  <div class="actions">
+  <div class="actions" id="actions">
     <a class="btn" href="nodes-lite.txt" target="_blank">⚡ 极速精简版 (nodes-lite.txt · Top 15)</a>
     <a class="btn" href="nodes.txt" target="_blank">📦 标准精选版 (nodes.txt · Top 40)</a>
+    <a class="btn" id="btn-direct" href="nodes-direct.txt" target="_blank" style="display:none">🔗 直连节点订阅 (nodes-direct.txt)</a>
     <a class="btn" href="data.json" target="_blank">📊 原始数据 (data.json)</a>
   </div>
 
@@ -68,12 +69,20 @@
   <div class="legend">综合评分由 带宽与负载(30%) + 真实 Worker 延迟与抖动(25%) + IP 纯净度(25%) + 住宅属性与稳定率(20%) 加权计算。</div>
 
   <div id="countries"></div>
+  <div id="direct-section"></div>
   <div class="footer" id="foot">加载中…</div>
 </div>
 
 <script>
 let DATA = null, FILTER = "all";
 function copyLink(text) { if (navigator.clipboard) navigator.clipboard.writeText(text); }
+function esc(v) {
+  return String(v == null ? "" : v)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
 
 function renderCards(d) {
   const s = d.stats || {};
@@ -142,9 +151,69 @@ function renderCountries() {
   }).join("");
 }
 
+function renderDirect() {
+  const box = document.getElementById("direct-section");
+  const btn = document.getElementById("btn-direct");
+  const dir = DATA && DATA.direct;
+  if (!dir || typeof dir !== "object") {
+    box.innerHTML = "";
+    if (btn) btn.style.display = "none";
+    return;
+  }
+  const st = dir.stats || {};
+  const nodes = Array.isArray(dir.nodes) ? dir.nodes : [];
+  if (btn) {
+    btn.style.display = "";
+    btn.textContent = "🔗 直连节点订阅 (nodes-direct.txt · " + (st.published || nodes.length || 0) + ")";
+  }
+  const srcParts = Object.entries(st.by_source || {}).map(function (kv) {
+    const v = kv[1] || {};
+    return esc(kv[0]) + " " + (v.ok || 0) + "/" + (v.total || 0) + " (住宅 " + (v.residential || 0) + ")";
+  });
+  const protoParts = Object.entries(st.by_protocol || {}).map(function (kv) {
+    const v = kv[1] || {};
+    return esc(kv[0]) + " " + (v.ok || 0) + "/" + (v.total || 0);
+  });
+  const rowsHtml = nodes.length ? nodes.map(function (n) {
+    let badge;
+    if (n.residential === "residential") badge = '<span class="badge b-res">住宅</span>';
+    else if (n.residential === "datacenter") badge = '<span class="badge b-dc">机房</span>';
+    else badge = '<span class="badge b-unk">未知</span>';
+    const exitText = [n.exit_ip || "", n.asn ? ("AS" + n.asn) : "", n.rdns || n.org || ""].filter(Boolean).join(" · ") || "-";
+    const uptimeStr = n.uptime_24 != null ? Math.round(Number(n.uptime_24) * 100) + "%" : "-";
+    return '<tr>' +
+      '<td><strong>' + esc(n.label || "-") + '</strong></td>' +
+      '<td>' + esc(n.source || "-") + '</td>' +
+      '<td>' + esc((n.protocol || "-") + (n.transport ? (" / " + n.transport) : "")) + '</td>' +
+      '<td>' + esc(n.exit_country || "-") + '</td>' +
+      '<td class="hide-m" style="color:var(--muted)">' + esc(exitText) + '</td>' +
+      '<td class="lat">' + (n.fraud != null ? ("F" + Math.round(Number(n.fraud))) : "-") + '</td>' +
+      '<td class="lat">' + (n.quality != null ? ("Q" + Math.round(Number(n.quality))) : "-") + '</td>' +
+      '<td class="lat">' + (n.latency_ms != null ? (n.latency_ms + " ms") : "-") + '</td>' +
+      '<td class="hide-m">' + esc(uptimeStr) + '</td>' +
+      '<td>' + badge + '</td>' +
+      '</tr>';
+  }).join("") : '<tr><td colspan="10" class="empty">本轮发布 0 个直连节点 (若上一轮有节点则已保留旧 nodes-direct.txt)</td></tr>';
+
+  box.innerHTML = '<div class="country" style="margin-top:20px">' +
+    '<div class="head">' +
+      '<span>🔗 直连节点 <span class="tag">客户端直连 · 不经过 CF/Worker · 独立订阅 <a href="nodes-direct.txt" target="_blank" style="color:var(--accent)">nodes-direct.txt</a></span></span>' +
+      '<span class="tag">候选 ' + (st.candidates || 0) + ' · 真连通 ' + (st.mihomo_ok || 0) + ' · 住宅 ' + (st.residential || 0) + ' · 发布 ' + (st.published || 0) + '</span>' +
+    '</div>' +
+    '<div style="padding:8px 16px;font-size:12px;color:var(--muted);border-top:1px solid var(--border)">' +
+      (srcParts.length ? ('按源: ' + srcParts.join(" | ") + '　') : '') +
+      (protoParts.length ? ('按协议: ' + protoParts.join(" | ")) : '') +
+      ' · 原始分享链接仅写入 nodes-direct.txt，本页不暴露凭据。' +
+    '</div>' +
+    '<table><thead><tr><th>标签</th><th>来源</th><th>协议/传输</th><th>出口国家</th><th class="hide-m">出口 IP / ASN / rDNS</th><th>欺诈分</th><th>综合评分</th><th>延迟</th><th class="hide-m">24次可用率</th><th>类型</th></tr></thead>' +
+    '<tbody>' + rowsHtml + '</tbody></table>' +
+  '</div>';
+}
+
 function render() {
   renderCards(DATA);
   renderCountries();
+  renderDirect();
   const s = DATA.stats || {};
   document.getElementById("foot").textContent =
     "数据时间 " + (DATA.generated_at || "?") + " · 来源 " + (DATA.source || "?") + " · 精选 " + (s.success || 0) + " / 全链可用 " + (s.success_raw || 0) + " / 检测 " + (s.checked || 0);

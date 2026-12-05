@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import os
 import subprocess
 import tempfile
+from urllib.parse import unquote
 
 import checker
 import clash_export
 import config
+import direct
 import edge
 import output
 import purity
@@ -1294,3 +1297,297 @@ def test_proxy_pool_publish_state_machine_blacklist_and_unified_naming(monkeypat
     assert proxy_pool.collect_and_verify(cfg_off, checker.make_session(2))[0] == []
     base_data = output.build_outputs([sstp_ph | {"success": True}], 1, 1, "test", cfg_off)
     assert "resi_pool_state" not in base_data
+
+
+def test_direct_link_to_clash_and_remark_rewrite():
+    # 1. VLESS: tcp / ws / grpc / xhttp / reality
+    v_tcp = direct.link_to_clash(
+        "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?type=tcp&security=tls&sni=a.example.com&fp=chrome#old"
+    )
+    assert v_tcp and v_tcp["type"] == "vless" and v_tcp["network"] == "tcp" and v_tcp["tls"] is True
+    assert v_tcp["servername"] == "a.example.com" and v_tcp["skip-cert-verify"] is True
+
+    v_ws = direct.link_to_clash(
+        "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?type=ws&security=tls&host=cdn.example.com&path=%2Fws#old"
+    )
+    assert v_ws and v_ws["network"] == "ws" and v_ws["ws-opts"]["path"] == "/ws"
+    assert v_ws["ws-opts"]["headers"]["Host"] == "cdn.example.com" and v_ws["skip-cert-verify"] is True
+
+    v_grpc = direct.link_to_clash(
+        "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?type=grpc&security=tls&serviceName=mygrpc#old"
+    )
+    assert v_grpc and v_grpc["network"] == "grpc" and v_grpc["grpc-opts"]["grpc-service-name"] == "mygrpc"
+
+    v_xhttp = direct.link_to_clash(
+        "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?type=xhttp&security=tls&path=%2Fxh&host=x.example.com&mode=auto#old"
+    )
+    assert v_xhttp and v_xhttp["network"] == "xhttp"
+    assert v_xhttp["xhttp-opts"] == {"path": "/xh", "host": "x.example.com", "mode": "auto"}
+
+    v_real = direct.link_to_clash(
+        "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?type=tcp&security=reality&sni=www.microsoft.com&pbk=PUBKEY123&sid=abcd&fp=firefox&flow=xtls-rprx-vision#old"
+    )
+    assert v_real and v_real["tls"] is True and v_real["reality-opts"] == {"public-key": "PUBKEY123", "short-id": "abcd"}
+    assert v_real["flow"] == "xtls-rprx-vision" and v_real["client-fingerprint"] == "firefox" and v_real["skip-cert-verify"] is True
+
+    # 2. VMess
+    vmess_obj = {
+        "v": "2", "ps": "orig-vmess", "add": "5.6.7.8", "port": "8443",
+        "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "aid": "0", "scy": "auto",
+        "net": "ws", "host": "vm.example.com", "path": "/v", "tls": "tls", "sni": "vm.example.com",
+    }
+    vmess_link = "vmess://" + base64.b64encode(json.dumps(vmess_obj).encode()).decode()
+    p_vmess = direct.link_to_clash(vmess_link)
+    assert p_vmess and p_vmess["type"] == "vmess" and p_vmess["port"] == 8443 and p_vmess["ws-opts"]["path"] == "/v"
+    assert p_vmess["skip-cert-verify"] is True
+
+    # 3. Trojan
+    p_trojan = direct.link_to_clash("trojan://secret:pwd@9.8.7.6:443?sni=tr.example.com&allowInsecure=1#tr")
+    assert p_trojan and p_trojan["type"] == "trojan" and p_trojan["password"] == "secret:pwd"
+    assert p_trojan["sni"] == "tr.example.com" and p_trojan["skip-cert-verify"] is True
+
+    # 4. SS: SIP002 + legacy base64 + 带 plugin 返回 None
+    sip002_cred = base64.urlsafe_b64encode(b"aes-256-gcm:pass123").decode().rstrip("=")
+    ss_sip002 = f"ss://{sip002_cred}@11.22.33.44:8388#orig"
+    p_ss1 = direct.link_to_clash(ss_sip002)
+    assert p_ss1 and p_ss1["type"] == "ss" and p_ss1["cipher"] == "aes-256-gcm" and p_ss1["password"] == "pass123"
+    assert p_ss1["skip-cert-verify"] is True
+
+    legacy_b64 = base64.b64encode(b"chacha20-ietf-poly1305:pw456@22.33.44.55:9000").decode()
+    p_ss2 = direct.link_to_clash(f"ss://{legacy_b64}#legacy")
+    assert p_ss2 and p_ss2["type"] == "ss" and p_ss2["server"] == "22.33.44.55" and p_ss2["port"] == 9000
+
+    assert direct.link_to_clash(f"ss://{sip002_cred}@11.22.33.44:8388?plugin=obfs-local%3Bobfs%3Dhttp#p") is None
+
+    # 5. AnyTLS / Hysteria2 / SOCKS5 / HTTPS / 不支持的 WireGuard
+    p_any = direct.link_to_clash("anytls://mypwd@114.32.1.2:443/?sni=any.example.com&insecure=1&fp=chrome#a")
+    assert p_any and p_any["type"] == "anytls" and p_any["password"] == "mypwd" and p_any["sni"] == "any.example.com"
+    assert p_any["skip-cert-verify"] is True
+
+    p_hy2 = direct.link_to_clash("hy2://hypwd@114.32.1.3:443?sni=hy.example.com&obfs=salamander&obfs-password=opw#h")
+    assert p_hy2 and p_hy2["type"] == "hysteria2" and p_hy2["obfs"] == "salamander" and p_hy2["obfs-password"] == "opw"
+    assert p_hy2["skip-cert-verify"] is True
+
+    p_s5 = direct.link_to_clash("socks5://user1:pass1@114.32.1.4:1080#s5")
+    assert p_s5 and p_s5["type"] == "socks5" and p_s5["username"] == "user1" and p_s5["password"] == "pass1"
+    assert p_s5["skip-cert-verify"] is True
+
+    p_https = direct.link_to_clash("https://user2:pass2@114.32.1.5:8443?sni=proxy.example.com#ht")
+    assert p_https and p_https["type"] == "http" and p_https["tls"] is True and p_https["username"] == "user2"
+    assert p_https["sni"] == "proxy.example.com" and p_https["skip-cert-verify"] is True
+
+    assert direct.link_to_clash("wireguard://privkey@1.2.3.4:51820?publickey=abc#wg") is None
+
+    # 6. 备注改写: 其余部分逐字节不变, 中文备注正确 URL 编码
+    label = "台湾-住宅-01-F4-Q10"
+    rewritten_vmess = direct.rewrite_link_remark(vmess_link, label)
+    decoded_vmess = json.loads(base64.b64decode(rewritten_vmess[len("vmess://") :]).decode("utf-8"))
+    assert decoded_vmess["ps"] == label
+    for k, v in vmess_obj.items():
+        if k != "ps":
+            assert decoded_vmess[k] == v
+
+    orig_vless = "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?type=ws&security=tls&path=%2Fws#old-name"
+    rewritten_vless = direct.rewrite_link_remark(orig_vless, label)
+    assert rewritten_vless.split("#", 1)[0] == orig_vless.split("#", 1)[0]
+    assert unquote(rewritten_vless.split("#", 1)[1]) == label
+    assert "%E5%8F%B0%E6%B9%BE" in rewritten_vless  # 中文已做 URL 编码
+
+    rewritten_ss = direct.rewrite_link_remark(ss_sip002, label)
+    assert rewritten_ss.split("#", 1)[0] == ss_sip002.split("#", 1)[0]
+    assert unquote(rewritten_ss.split("#", 1)[1]) == label
+
+
+def test_direct_mihomo_config_and_prune_retry(monkeypatch, tmp_path):
+    items = [
+        {"proxy": direct.link_to_clash("anytls://p0@1.1.1.1:443#a")},
+        {"proxy": direct.link_to_clash("anytls://p1@2.2.2.2:443#b")},
+        {"proxy": direct.link_to_clash("anytls://p2@3.3.3.3:443#c")},
+    ]
+    cfg_obj = direct.build_mihomo_config(items, base_port=20000)
+    assert cfg_obj["mode"] == "global"
+    assert cfg_obj["dns"]["nameserver"] == ["https://1.1.1.1/dns-query"]
+    assert len(cfg_obj["listeners"]) == 3
+    assert [l["port"] for l in cfg_obj["listeners"]] == [20000, 20001, 20002]
+    assert [l["proxy"] for l in cfg_obj["listeners"]] == ["p0", "p1", "p2"]
+    assert all(p["skip-cert-verify"] is True for p in cfg_obj["proxies"])
+
+    calls = {"n": 0}
+
+    def _fake_run(cmd, **kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return subprocess.CompletedProcess(cmd, 1, "", 'level=fatal msg="Parse config error: proxy 1: unsupported"')
+        return subprocess.CompletedProcess(cmd, 0, "configuration test is successful", "")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    kept, cfg_path, pruned = direct.validate_and_prune_config("/bin/mihomo", items, str(tmp_path), base_port=20000)
+    assert calls["n"] == 2
+    assert pruned == 1
+    assert len(kept) == 2
+    assert [x["proxy"]["server"] for x in kept] == ["1.1.1.1", "3.3.3.3"]
+    final_cfg = json.loads(open(cfg_path, encoding="utf-8").read())
+    assert [l["port"] for l in final_cfg["listeners"]] == [20000, 20001]
+
+
+def test_direct_pipeline_exit_ip_rules_caps_carryover_and_invariance(monkeypatch, tmp_path):
+    # 1. ENABLE_DIRECT_NODES=0 时绝不下载/启动 mihomo, 不生成 nodes-direct.txt
+    cfg_off = config.load_config(
+        env={
+            "CHECK_WORKER": "https://w.example/check?sstp=vpn:vpn@",
+            "PUBLIC_DIR": str(tmp_path / "off"),
+            "EDT_DOMAIN": "edt.example.com",
+            "EDT_UUID": "11111111-2222-3333-4444-555555555555",
+        }
+    )
+    assert cfg_off.enable_direct_nodes is False
+
+    def _boom(*a, **kw):
+        raise AssertionError("ENABLE_DIRECT_NODES=0 不允许触发 mihomo!")
+
+    monkeypatch.setattr(direct, "ensure_mihomo_binary", _boom)
+    monkeypatch.setattr(direct, "probe_via_mihomo", _boom)
+    d_txt, d_sec, _ = direct.collect_and_verify(cfg_off, checker.make_session(2))
+    assert d_txt is None and d_sec is None
+
+    # 2. 构造 4 个直连候选:
+    #    - n1: 入口服务器是机房 IP (34.80.1.1), 但真实出口是台湾 HiNet (AS3462) -> 必须判为住宅并发布!
+    #    - n2: 台湾 HiNet 但欺诈分 F80 > MAX_FRAUD_SCORE(45) -> 必须丢弃!
+    #    - n3: 出口为数据中心 (AS15169 Google) -> DIRECT_RESIDENTIAL_ONLY=1 必须丢弃!
+    #    - n4, n5: 日本 OCN 住宅 (测试每国上限=1 / 总上限=2)
+    raw_links = [
+        ("zmxoo", "anytls://tw1@34.80.1.1:443/?sni=tw.example.com#orig-dc-host"),
+        ("zmxoo", "https://u:p@34.80.1.2:8443#high-fraud"),
+        ("zmxoo", "vless://11111111-2222-3333-4444-555555555555@34.80.1.3:443?type=ws&security=tls#dc-exit"),
+        ("zmxoo", "anytls://jp1@45.1.1.1:443/?sni=jp1.example.com#jp1"),
+        ("zmxoo", "anytls://jp2@45.1.1.2:443/?sni=jp2.example.com#jp2"),
+    ]
+    cands = []
+    for src, ln in raw_links:
+        p = direct.link_to_clash(ln)
+        cands.append(
+            {
+                "node_id": direct.direct_node_id(p),
+                "direct_source": src,
+                "protocol": direct.direct_dedupe_key(p)[0],
+                "transport": "tcp+tls",
+                "host": p["server"],
+                "port": p["port"],
+                "link": ln,
+                "proxy": p,
+            }
+        )
+
+    cfg_on = config.load_config(
+        env={
+            "CHECK_WORKER": "https://w.example/check?sstp=vpn:vpn@",
+            "PUBLIC_DIR": str(tmp_path / "on"),
+            "EDT_DOMAIN": "edt.example.com",
+            "EDT_UUID": "11111111-2222-3333-4444-555555555555",
+            "ENABLE_DIRECT_NODES": "1",
+            "DIRECT_RESIDENTIAL_ONLY": "1",
+            "MAX_FRAUD_SCORE": "45",
+            "MAX_NODES_PER_COUNTRY": "1",
+            "MAX_TOTAL_NODES": "2",
+        }
+    )
+
+    monkeypatch.setattr(direct, "ensure_mihomo_binary", lambda c: "/fake/mihomo")
+    monkeypatch.setattr(direct, "collect_direct_candidates", lambda c, s: (list(cands), {}))
+
+    exit_map = {
+        "34.80.1.1": ("114.32.10.20", "TW", 3462, "HiNet", "114-32-10-20.dynamic-ip.hinet.net", 4),
+        "34.80.1.2": ("114.32.10.21", "TW", 3462, "HiNet", "114-32-10-21.dynamic-ip.hinet.net", 80),
+        "34.80.1.3": ("34.80.1.3", "TW", 15169, "Google LLC", "3.1.80.34.bc.googleusercontent.com", 10),
+        "45.1.1.1": ("180.34.95.17", "JP", 4713, "OCN", "p1.tokyo.ocn.ne.jp", 6),
+        "45.1.1.2": ("180.34.95.18", "JP", 4713, "OCN", "p2.tokyo.ocn.ne.jp", 12),
+    }
+
+    def _fake_probe(mbin, items, **kw):
+        out = []
+        for idx, it in enumerate(items):
+            rec = dict(it)
+            ex_ip, cc, asn_n, org, rdns, _ = exit_map[it["host"]]
+            rec.update({
+                "success": True, "status": "success", "latency_ms": 200 + idx * 30, "worker_latency_ms": 200 + idx * 30,
+                "country_code": cc, "country": cc,
+                "exit": {"ip": ex_ip, "country_code": cc, "country": cc},
+            })
+            out.append(rec)
+        return out
+
+    def _fake_annotate(items, hist, c):
+        for it in items:
+            # 确认 host 已被临时清空, 避免服务器域名污染出口判定
+            assert it["host"] == ""
+            ex_ip = it["exit"]["ip"]
+            _, cc, asn_n, org, rdns, fraud = next(v for v in exit_map.values() if v[0] == ex_ip)
+            it["purity"] = {
+                "schema": 2, "fraud": fraud, "purity": 100 - fraud,
+                "asn": asn_n, "org": org, "rdns": rdns,
+                "sources": {"ip_api": {"asn": asn_n, "country_code": cc, "org": org, "hosting": asn_n == 15169}},
+            }
+            it["residential"] = checker.classify_network("", org, None, asn=asn_n, rdns=rdns)
+            it["quality_100"] = purity.quality_score_100(it)
+            it["quality"] = purity.quality_score(it)
+        return len(items)
+
+    monkeypatch.setattr(direct, "probe_via_mihomo", _fake_probe)
+    monkeypatch.setattr(purity, "annotate", _fake_annotate)
+
+    # 第 1 轮: 仅 1 次通过 -> 不发布 (published=0)
+    t0 = 1_750_000_000
+    txt1, sec1, st1 = direct.collect_and_verify(cfg_on, checker.make_session(2), {}, "", {("TW", "residential"): 1}, now=t0)
+    assert txt1 is None
+    assert sec1["stats"]["published"] == 0
+    assert sec1["stats"]["residential"] == 4  # n1(HiNet), n2(HiNet), n4(OCN), n5(OCN)
+
+    # 第 2 轮: 连续 2 次通过 -> 发布! 且 n1 入口是 34.80.1.1 机房但出口是 HiNet -> 判住宅并接着 TW-住宅-01 编为 02!
+    txt2, sec2, st2 = direct.collect_and_verify(cfg_on, checker.make_session(2), st1, "", {("TW", "residential"): 1}, now=t0 + 3600)
+    assert txt2 is not None
+    lines = [l for l in txt2.splitlines() if l.strip()]
+    assert len(lines) == 2  # 每国上限 1 (1 TW + 1 JP), 总上限 2; F80 与 Google 机房均已丢弃!
+    assert len(sec2["nodes"]) == 2
+    assert sec2["nodes"][0]["label"].startswith("台湾-住宅-02-F4-Q")
+    assert sec2["nodes"][1]["label"].startswith("日本-住宅-01-F6-Q")
+    # 确认 data.json["direct"] 不含任何原始链接凭据!
+    serialized_sec2 = json.dumps(sec2, ensure_ascii=False)
+    assert "anytls://" not in serialized_sec2 and "tw1@" not in serialized_sec2
+
+    # 标签与 output.format_node_entries 对同一节点生成的标签完全相同
+    same_node = {
+        "host": "114.32.10.20", "port": 443, "country": "Taiwan", "country_code": "TW",
+        "residential": "residential", "purity": {"fraud": 4, "purity": 96},
+        "quality": sec2["nodes"][0]["quality"], "latency_ms": 200,
+    }
+    expected_from_entries = output.format_node_entries(
+        [same_node, dict(same_node, host="114.32.10.29")], ["172.64.229.7:443"]
+    )[1]["label"]
+    assert sec2["nodes"][0]["label"] == expected_from_entries
+
+    # 第 3 轮: 所有节点失败 -> 失败 1 次即下线 (published=0), 但保留上次 nodes-direct.txt 不清空!
+    monkeypatch.setattr(direct, "probe_via_mihomo", lambda mbin, items, **kw: [dict(x, success=False, exit=None) for x in items])
+    txt3, sec3, st3 = direct.collect_and_verify(cfg_on, checker.make_session(2), st2, txt2, {("TW", "residential"): 1}, now=t0 + 7200)
+    assert sec3["stats"]["published"] == 0
+    assert txt3 == txt2  # 原样保留上次文件!
+
+    # 3. 开关开/关时 nodes.txt / nodes-lite.txt / clash.yaml 逐字节一致!
+    sstp_sample = [
+        {
+            "host": "vpntw01.opengw.net", "port": 443, "country": "Taiwan", "country_code": "TW",
+            "success": True, "residential": "residential", "speed_mbps": 80.0, "worker_latency_ms": 2100,
+            "latency_ms": 2100, "purity": {"schema": 2, "fraud": 4, "purity": 96}, "quality": 10, "quality_100": 95,
+        }
+    ]
+    edge_hosts = ["172.64.229.7:443"]
+    data_off = output.build_outputs(sstp_sample, 1, 1, "test", cfg_off)
+    data_on = output.build_outputs(sstp_sample, 1, 1, "test", cfg_on, direct=sec2, direct_state=st2)
+    output.write_outputs(cfg_off, data_off, edge_hosts, direct_text=None)
+    output.write_outputs(cfg_on, data_on, edge_hosts, direct_text=txt2)
+
+    assert not os.path.exists(os.path.join(output.output_dir(cfg_off), "nodes-direct.txt"))
+    assert os.path.exists(os.path.join(output.output_dir(cfg_on), "nodes-direct.txt"))
+    for fname in ("nodes.txt", "nodes-lite.txt", "clash.yaml"):
+        b_off = open(os.path.join(output.output_dir(cfg_off), fname), "rb").read()
+        b_on = open(os.path.join(output.output_dir(cfg_on), fname), "rb").read()
+        assert b_off == b_on, f"{fname} differs when ENABLE_DIRECT_NODES toggles!"

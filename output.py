@@ -199,6 +199,8 @@ def build_outputs(
     vpntaiwan_state: dict[str, Any] | None = None,
     asia_proxies_state: dict[str, Any] | None = None,
     resi_pool_state: dict[str, Any] | None = None,
+    direct: dict[str, Any] | None = None,
+    direct_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """汇总检测结果, 按质量精简后生成 data.json 内容."""
     results_list = list(results)
@@ -292,6 +294,10 @@ def build_outputs(
         payload["asia_proxies_state"] = asia_proxies_state
     if resi_pool_state:
         payload["resi_pool_state"] = resi_pool_state
+    if direct:
+        payload["direct"] = direct
+    if direct_state:
+        payload["direct_state"] = direct_state
     return payload
 
 
@@ -305,6 +311,39 @@ def _pick_entry(edge_hosts: list[str], ports: list[int], index: int) -> str:
     if not sep:
         return f"{host}:{port}"
     return f"{base}:{port}"
+
+
+def format_node_label(node: dict[str, Any], country_code: str, seq: int) -> str:
+    """统一节点标签生成器 (供 nodes.txt / nodes-lite.txt / clash.yaml / nodes-direct.txt 共用).
+
+    格式: 国家-类型-序号-F<欺诈分>-Q<综合分> (不加任何额外前缀后缀).
+    """
+    code = str(country_code or node.get("country_code") or "?").upper()
+    zh = COUNTRY_ZH.get(code) or (code if code != "?" else "未知")
+    labels = dict(NETWORK_BUCKETS)
+    kind = node.get("residential") or "unknown"
+    if kind not in labels:
+        kind = "unknown"
+    fraud = purity.effective_fraud(node)
+    fraud_suffix = f"-F{int(round(float(fraud)))}" if isinstance(fraud, (int, float)) else ""
+    quality = node.get("quality")
+    quality_suffix = f"-Q{int(round(float(quality)))}" if isinstance(quality, (int, float)) else ""
+    return f"{zh}-{labels[kind]}-{int(seq):02d}{fraud_suffix}{quality_suffix}"
+
+
+def count_nodes_by_country_kind(nodes: Iterable[dict[str, Any]]) -> dict[tuple[str, str], int]:
+    """统计各 (country_code, kind) 已占用的序号数, 供 nodes-direct.txt 接着连续编号."""
+    valid_kinds = {k for k, _ in NETWORK_BUCKETS}
+    counts: dict[tuple[str, str], int] = {}
+    for node in nodes:
+        if node.get("source") in ("asia_proxies", "vpntaiwan"):
+            continue
+        code = str(node.get("country_code") or "?").upper()
+        kind = node.get("residential") or "unknown"
+        if kind not in valid_kinds:
+            kind = "unknown"
+        counts[(code, kind)] = counts.get((code, kind), 0) + 1
+    return counts
 
 
 def format_node_entries(
@@ -359,8 +398,8 @@ def format_node_entries(
                 landing_url = str(node.get("link") or "").strip() or f"sstp://vpn:vpn@{node['host']}:{node['port']}"
             else:
                 counters[kind] += 1
-                # 严格沿用统一命名: 国家-类型-序号-F<欺诈分>-Q<综合分> (SSTP 与 5 源住宅池共用连续计数, 无额外前后缀)
-                label = f"{zh}-{labels[kind]}-{counters[kind]:02d}{fraud_suffix}{quality_suffix}"
+                # 严格沿用统一命名函数: 国家-类型-序号-F<欺诈分>-Q<综合分>
+                label = format_node_label(node, code, counters[kind])
                 landing_url = str(node.get("link") or "").strip() or f"sstp://vpn:vpn@{node['host']}:{node['port']}"
 
             entries.append(
@@ -474,8 +513,14 @@ def _strip_public_sub_credentials(data: dict[str, Any], has_secret_key: bool) ->
     return cleaned
 
 
-def write_outputs(cfg: Config, data: dict[str, Any], edge_hosts: list[str]) -> list[str]:
-    """写出全部产物 (data.json / index.html / nodes.txt / nodes-lite.txt / 可选 clash.yaml)."""
+def write_outputs(
+    cfg: Config,
+    data: dict[str, Any],
+    edge_hosts: list[str],
+    *,
+    direct_text: str | None = None,
+) -> list[str]:
+    """写出全部产物 (data.json / index.html / nodes.txt / nodes-lite.txt / 可选 clash.yaml / 可选 nodes-direct.txt)."""
     safe_data = _strip_public_sub_credentials(data, bool(cfg.secret_key))
     out_dir = output_dir(cfg)
     os.makedirs(out_dir, exist_ok=True)
@@ -514,5 +559,12 @@ def write_outputs(cfg: Config, data: dict[str, Any], edge_hosts: list[str]) -> l
         with open(clash_path, "w", encoding="utf-8") as handle:
             handle.write(clash_export.build_clash_yaml(entries, cfg))
         written.append(clash_path)
+
+    # 直连协议节点独立订阅 (仅在 ENABLE_DIRECT_NODES=1 且有产出/保留文本时写出, 绝不混入 nodes.txt/clash.yaml)
+    if direct_text is not None and direct_text.strip():
+        direct_path = os.path.join(out_dir, "nodes-direct.txt")
+        with open(direct_path, "w", encoding="utf-8") as handle:
+            handle.write(direct_text if direct_text.endswith("\n") else direct_text + "\n")
+        written.append(direct_path)
 
     return written

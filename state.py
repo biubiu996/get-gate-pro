@@ -24,6 +24,7 @@ class PreviousState:
     asia_proxies_state: dict[str, Any] = field(default_factory=dict)
     resi_pool_state: dict[str, Any] = field(default_factory=dict)
     previous_resi_pool_nodes: list[dict[str, Any]] = field(default_factory=list)
+    direct_state: dict[str, Any] = field(default_factory=dict)
 
 
 def node_key(node: dict[str, Any]) -> str:
@@ -451,6 +452,8 @@ def fetch_previous_state(url: str, timeout: float, max_keep: int = 40) -> Previo
     asia_state = dict(raw_asia) if isinstance(raw_asia, dict) else {}
     raw_resi_pool = data.get("resi_pool_state") if isinstance(data, dict) else None
     resi_pool_state = dict(raw_resi_pool) if isinstance(raw_resi_pool, dict) else {}
+    raw_direct = data.get("direct_state") if isinstance(data, dict) else None
+    direct_state = dict(raw_direct) if isinstance(raw_direct, dict) else {}
     prev_resi_pool_nodes = [
         dict(item)
         for item in available
@@ -466,4 +469,20 @@ def fetch_previous_state(url: str, timeout: float, max_keep: int = 40) -> Previo
         asia_proxies_state=asia_state,
         resi_pool_state=resi_pool_state,
         previous_resi_pool_nodes=prev_resi_pool_nodes,
+        direct_state=direct_state,
     )
+
+
+def fetch_previous_text(url: str, timeout: float) -> str:
+    """读取上一轮文本产物 (如 nodes-direct.txt), 用于本轮结果为 0 时保底保留."""
+    if not url:
+        return ""
+    try:
+        resp = requests.get(
+            url, timeout=timeout, headers={"User-Agent": "Mozilla/5.0 (gate-checker/2.0)"}
+        )
+        if resp.status_code == 200 and resp.text.strip():
+            return resp.content.decode("utf-8", errors="replace")
+    except Exception:
+        pass
+    return ""

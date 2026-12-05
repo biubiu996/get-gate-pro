@@ -16,6 +16,7 @@
 | **轻量 Mihomo & 可选固定落地** | 第三方订阅转换动辄 2 万行规则 + 百节点 `load-balance` 导致 Clash 卡顿 | 原生输出 `clash.yaml`（`.mrs` 二进制规则 + 零泄露 DoH + AI/流媒体高危区隔离 + 微信/国内直连），并预留可选 **`STATIC_LANDING` + `dialer-proxy` 链式固定落地**（不配时零侵入） |
 | **可选 `vpntaiwan` 台湾家宽补池** | VPN Gate 经常长时间无台湾节点，而公开订阅里大量云厂商 IP 冒充“台湾” | 默认关闭（`ENABLE_VPNTAIWAN=0`）；开启后只收 Worker 可直拨协议（`socks5` / `http` / `https` / `turn`），DoH 解析 + 严格 ASN 白名单（台湾 HiNet 等 12 个家宽 ASN 优先，剔除 Google/阿里云/GTHost/CF 等云 ASN）+ 必须走 `CHECK_WORKER` 全链实测与出口复验，保留原域名、标注公开订阅且不排默认首位 |
 | **可选 5 源统一住宅代理池** | 免费代理 75% 端口不通、10s 超时会漏杀 90% 活节点、标签准确率不一、且半小时失活率高 | 新增 `sources/proxy_pool.py`（默认关闭 `ENABLE_RESI_POOL=0`），按独立开关接入实测覆盖率最高的 5 源（`proxifly` 9 国 / `monosans` / `trio666` / `dpangestuw` / 可选 `gfpcom` HTTP），统一 9 国池（`TW,JP,KR,HK,SG,PH,TR,DE,BO`）+ `ipdeny` 24h 缓存 CIDR 预筛 + `asyncio` 500 并发 TCP 预筛(4s) + 严格 TLS 证书校验出口测试(30s, 证书异常即拉黑 24h) + 自有 Worker 全链复测 + 严格 ASN 白名单（含 HK/PH/TR/DE/BO）+ 可选 AI 三站检测（`SITE_CHECK=1`）；连续 2 次（间隔 `>=10min`）才发布，失败 1 次下线，每国上限 3 / 总上限 12，沿用统一 `国家-类型-序号-F-Q` 命名 |
+| **可选直连协议节点订阅** | VLESS / Trojan / AnyTLS / Reality / Hysteria2 / SS / VMess 无法走 CF Worker 拨号，但公开源里存在稳定的台湾 HiNet 真家宽 | 新增 `direct.py`（默认关闭 `ENABLE_DIRECT_NODES=0`），接入 `zmxoo.xyz`（默认开）与 `vpntaiwan`（默认关）；仅用固定版本 `mihomo`（`v1.19.34`）作本地临时测活工具（不开 TUN、不做链式代理），以真实出口 IP 走相同 `classify_network` + `purity` 评估 + `DIRECT_RESIDENTIAL_ONLY=1` + 连续 2 次发布；独立输出 `nodes-direct.txt`（绝不混入 `nodes.txt`/`nodes-lite.txt`/`clash.yaml`，且共享同一套 `国家-类型-序号-F-Q` 连续编号） |
 
 ---
 
@@ -145,6 +146,10 @@ PUBLIC_DIR=/tmp/get-gate-out CHECK_WORKER="https://your-worker.workers.dev/check
 | `RESI_POOL_MAX_PER_COUNTRY` / `RESI_POOL_MAX_TOTAL` | Variable | `3` / `12` | 住宅代理池单国发布上限与总发布上限 |
 | `SITE_CHECK` | Variable | `0` | 设为 `1` 时对住宅池出口检测 `chatgpt.com`/`gemini.google.com`/`claude.ai`（仅淘汰明确封区，CF 403 挑战页只记录不淘汰） |
 | `CHECK_WORKER_BASE` | Secret/env | 自动从 `CHECK_WORKER` 推导 | Worker 基址（去掉 query），供 `socks5`/`http`/`https` 全链复测使用，不破坏 SSTP 原逻辑 |
+| `ENABLE_DIRECT_NODES` | Variable | `0` | 直连协议节点总开关（默认关闭，`0` 时不下载不启动 `mihomo`、不生成 `nodes-direct.txt`；开启后绝不影响 `nodes.txt`/`nodes-lite.txt`/`clash.yaml`） |
+| `ENABLE_DIRECT_ZMXOO` / `ENABLE_DIRECT_VPNTAIWAN` | Variable | `1` / `0` | 直连节点源独立开关（`zmxoo.xyz` 默认开，`vpntaiwan` 默认关） |
+| `DIRECT_RESIDENTIAL_ONLY` | Variable | `1` | 直连节点默认仅发布经出口 IP 确认的真住宅（防止大量机房节点混入） |
+| `MIHOMO_VERSION` | Variable | `v1.19.34` | Actions 临时下载 `mihomo` 检测工具的固定版本号（仅测活使用，不做链式、不写入产物） |
 
 ---
 
