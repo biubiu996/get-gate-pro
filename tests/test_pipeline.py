@@ -2193,4 +2193,22 @@ def test_sstp_extra_parse_doh_dedupe_purity_ranking_and_off_invariance(monkeypat
     assert entries[1]["landing_url"] == "socks5://180.34.95.99:1080"
     assert entries[1]["label"] == "日本-住宅-02-F1-Q10"
 
+    # 5. 同 IP 同时出现在纯 IP 源 (kaklaber) 与域名源 (f0rc3run *.opengw.net) 时,
+    #    域名项优先胜出去重 (保证 Cloudflare Worker TLS SNI 校验通过)!
+    monkeypatch.setattr(
+        sstp_extra,
+        "_fetch_source_lines",
+        lambda url, session, timeout=30.0: ["Japan | 180.34.95.2:443"] if "Kaklaber" in url else ["Japan | vpn2.opengw.net:443"],
+    )
+    monkeypatch.setattr(
+        vpntaiwan,
+        "_resolve_hosts_parallel",
+        lambda hosts, session, cache, timeout=5.0: cache.update({"vpn2.opengw.net": ["180.34.95.2"]}),
+    )
+    dom_nodes, _ = sstp_extra.collect_and_verify(cfg_on, checker.make_session(2))
+    assert len(dom_nodes) == 1
+    assert dom_nodes[0]["host"] == "vpn2.opengw.net"
+    assert dom_nodes[0]["link"] == "sstp://vpn:vpn@vpn2.opengw.net:443"
+    assert dom_nodes[0]["sstp_source"] == "f0rc3run"
+
 

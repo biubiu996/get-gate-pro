@@ -300,6 +300,7 @@ def _prescreen_for_worker(
     for cc, grp in sorted(by_cc.items()):
         grp.sort(
             key=lambda x: (
+                0 if not x.get("is_ipv4") else 1,
                 0 if x.get("_pre_resi_asn") else 1,
                 int(x.get("probe_latency_ms") or 99999),
                 str(x.get("ip") or ""),
@@ -379,10 +380,12 @@ def collect_and_verify(
             )
         return [], {"by_source": stats_by_source}
 
-    # 跳过 VPN Gate 本轮已通过的 IP (只留第一个通过项), 对剩余候选执行 SSTP TLS+SSTP_DUPLEX_POST 探测
+    # 跳过 VPN Gate 本轮已通过的 IP (只留第一个通过项), 域名型 (*.opengw.net) 优先于纯 IP 参与去重
+    # (Cloudflare Worker connect(secureTransport:'on') 严格校验证书 SNI, 域名型可直通全链复测)
+    prioritized_resolved = sorted(all_resolved, key=lambda c: 0 if not c.get("is_ipv4") else 1)
     to_probe: list[dict[str, Any]] = []
     seen_probe_hp: set[tuple[str, int]] = set()
-    for c in all_resolved:
+    for c in prioritized_resolved:
         if c["ip"] in passing_ips:
             continue
         hp = (c["ip"], int(c["port"]))
